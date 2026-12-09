@@ -25,7 +25,7 @@ hyper = { version = "1.6", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server", "server-auto", "client", "client-legacy"] }
 libc = "0.2"
 plist = "1.7"
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "zeroize"] }
 rustix = { version = "1.0", features = ["fs", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.12"
