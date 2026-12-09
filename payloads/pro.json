@@ -1,0 +1,36 @@
+{
+  "currentTier": {
+    "id": "free-tier",
+    "name": "Antigravity",
+    "hasAcceptedTos": true,
+    "hasOnboardedPreviously": true
+  },
+  "allowedTiers": [
+    {
+      "id": "free-tier",
+      "name": "Antigravity",
+      "isDefault": true
+    },
+    {
+      "id": "standard-tier",
+      "name": "Gemini Code Assist"
+    }
+  ],
+  "ineligibleTiers": [],
+  "cloudaicompanionProject": "aicode-consumers",
+  "gcpManaged": false,
+  "paidTier": {
+    "id": "g1-pro-tier",
+    "name": "Google AI Pro",
+    "description": "Google AI Pro",
+    "upgradeSubscriptionUri": "https://antigravity.google/g1-upgrade",
+    "upgradeSubscriptionText": "You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+    "upgradeButtonText": "Upgrade to AI Ultra",
+    "availableCredits": [
+      {
+        "creditType": "GOOGLE_ONE_AI",
+        "minimumCreditAmountForUsage": "50"
+      }
+    ]
+  }
+}
