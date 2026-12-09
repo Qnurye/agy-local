@@ -1,3 +1,3 @@
-fn main() {
-    println!("agy-local {}", agy_local::version());
+fn main() -> std::process::ExitCode {
+    agy_local::cli::run()
 }

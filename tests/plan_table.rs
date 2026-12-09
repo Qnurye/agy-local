@@ -335,6 +335,7 @@ fn purge_legacy_removes_only_exact_fingerprints() {
     assert!(world.state().keychain.contains_key(&foreign_sha));
     assert!(world.file(&world.layout.legacy_ca_file).is_none());
     assert!(!world.state().dirs.contains(world.layout.legacy_ca_file.parent().unwrap()));
+    assert!(!world.state().dirs.contains(&world.layout.state_dir), "purge on an absent machine leaves no state dir");
 
     let default = request(TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy::default()));
     assert!(world.converge(&default).unwrap().report.executed.is_empty());

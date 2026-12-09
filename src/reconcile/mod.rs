@@ -79,6 +79,9 @@ pub fn converge(m: &Machine<'_>, request: &Request) -> Result<Outcome, EngineErr
         })?;
         drive(m, &txn, &plan, &mut executor, request.now)?;
         snapshot::finish(m)?;
+        if !observed.state_dir && !matches!(request.target, Target::Active(_)) {
+            m.files.remove_dir_if_empty(&m.layout.state_dir).map_err(SysError::from)?;
+        }
     }
     Ok(Outcome {
         report: executor.report,
