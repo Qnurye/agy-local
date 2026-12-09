@@ -9,7 +9,7 @@ pub use execute::{Executor, Report, StepError, StepFailure};
 pub use observe::{Observed, observe};
 pub use plan::{FailureKind, Plan, PlanError, Step, plan};
 
-use crate::domain::{Digest, Generation, Policy, Snapshot, Target, TxnCommand, TxnFile, TxnGoal};
+use crate::domain::{Generation, Policy, Snapshot, Target, TxnCommand, TxnFile, TxnGoal};
 use crate::legacy::LegacyFindings;
 use crate::system::{Machine, SysError};
 
@@ -18,7 +18,6 @@ pub struct Request {
     pub command: TxnCommand,
     pub target: Target,
     pub now: OffsetDateTime,
-    pub legacy_override: Option<Digest>,
 }
 
 #[derive(Debug)]
@@ -60,10 +59,12 @@ impl EngineError {
 }
 
 pub fn converge(m: &Machine<'_>, request: &Request) -> Result<Outcome, EngineError> {
-    let recovered = recover(m, request)?;
-    let observed = observe(m, request.legacy_override)?;
+    let recovered = recover(m, request.now)?;
+    let observed = observe(m, request.target.legacy_ca_sha256())?;
     let plan = plan::plan(&observed, &request.target, request.now)?;
     let mut executor = Executor::new(m, request.now, true);
+    let mut residue = plan.residue.clone();
+    let created_state_dir = !observed.state_dir;
     if !plan.steps.is_empty() {
         let txn = snapshot::begin(
             m,
@@ -73,22 +74,31 @@ pub fn converge(m: &Machine<'_>, request: &Request) -> Result<Outcome, EngineErr
             request.now,
         )
         .inspect_err(|_| {
-            if !observed.state_dir {
+            if created_state_dir {
                 let _ = m.files.remove_dir_all(&m.layout.state_dir);
             }
         })?;
-        drive(m, &txn, &plan, &mut executor, request.now)?;
+        drive(m, &txn, &plan, &mut executor, request.now).inspect_err(|_| {
+            if created_state_dir {
+                let _ = m.files.remove_dir_if_empty(&m.layout.state_dir);
+            }
+        })?;
         snapshot::finish(m)?;
-        if !observed.state_dir && !matches!(request.target, Target::Active(_)) {
-            m.files.remove_dir_if_empty(&m.layout.state_dir).map_err(SysError::from)?;
+    }
+    for step in &plan.cleanup {
+        if let Err(error) = executor.run(step) {
+            residue.push(format!("post-commit cleanup: {error}"));
         }
+    }
+    if !plan.steps.is_empty() && created_state_dir && !matches!(request.target, Target::Active(_)) {
+        m.files.remove_dir_if_empty(&m.layout.state_dir).map_err(SysError::from)?;
     }
     Ok(Outcome {
         report: executor.report,
         generation: plan.generation,
         legacy: observed.legacy,
         recovered,
-        residue: plan.residue,
+        residue,
     })
 }
 
@@ -148,7 +158,7 @@ fn goal_of(target: &Target, generation: Option<Generation>) -> TxnGoal {
 fn best_effort(m: &Machine<'_>, plan: &Plan, now: OffsetDateTime) -> Vec<String> {
     let mut residue = plan.residue.clone();
     let mut executor = Executor::new(m, now, false);
-    for step in &plan.steps {
+    for step in plan.all_steps() {
         if let Err(error) = executor.run(step) {
             residue.push(error.to_string());
         }
@@ -169,7 +179,7 @@ pub fn restore(m: &Machine<'_>, from: &Snapshot, now: OffsetDateTime) -> Vec<Str
     residue
 }
 
-fn recover(m: &Machine<'_>, request: &Request) -> Result<Option<TxnCommand>, EngineError> {
+fn recover(m: &Machine<'_>, now: OffsetDateTime) -> Result<Option<TxnCommand>, EngineError> {
     let Some(bytes) = m.files.read(&m.layout.txn()).map_err(SysError::from)? else {
         return Ok(None);
     };
@@ -182,9 +192,10 @@ fn recover(m: &Machine<'_>, request: &Request) -> Result<Option<TxnCommand>, Eng
         "agy-local: recovering interrupted {:?} transaction {} from pid {}",
         txn.command, txn.id, txn.pid
     ));
-    let observed = observe(m, request.legacy_override)?;
-    let residue = match plan::plan(&observed, &txn.recovery_target(), request.now) {
-        Ok(plan) => best_effort(m, &plan, request.now),
+    let target = txn.recovery_target();
+    let observed = observe(m, target.legacy_ca_sha256())?;
+    let residue = match plan::plan(&observed, &target, now) {
+        Ok(plan) => best_effort(m, &plan, now),
         Err(e) => vec![e.to_string()],
     };
     for note in residue {

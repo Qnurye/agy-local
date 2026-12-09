@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::domain::{
-    CaId, Digest, HostsDocument, HostsError, ManagedHosts, OwnedLedger, ServingConfig, TxnFile,
+    CaId, CaState, Digest, HostsDocument, HostsError, ManagedHosts, OwnedLedger, ServingConfig,
+    TxnFile,
 };
 use crate::ipc::DaemonStatus;
 use crate::legacy::{self, LegacyFindings};
@@ -44,7 +45,10 @@ pub struct Observed {
 
 impl Observed {
     pub fn trusted(&self, sha256: &Digest) -> bool {
-        self.ledger.find(sha256).is_some() && self.keychain.contains(sha256)
+        self.ledger
+            .find(sha256)
+            .is_some_and(|ca| ca.state == CaState::Trusted)
+            && self.keychain.contains(sha256)
     }
 }
 

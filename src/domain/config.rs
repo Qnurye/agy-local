@@ -150,7 +150,8 @@ pub enum ProxyUrlError {
 
 impl ProxyUrl {
     pub fn parse(text: &str) -> Result<Self, ProxyUrlError> {
-        let fail_scheme = || ProxyUrlError::Scheme(text.to_owned());
+        let shown = redact_userinfo(text);
+        let fail_scheme = || ProxyUrlError::Scheme(shown.clone());
         let (scheme, rest) = text.split_once("://").ok_or_else(fail_scheme)?;
         let scheme = match scheme.to_ascii_lowercase().as_str() {
             "http" => ProxyScheme::Http,
@@ -160,25 +161,28 @@ impl ProxyUrl {
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         if rest.contains(['/', '?', '#']) {
-            return Err(ProxyUrlError::Path(text.to_owned()));
+            return Err(ProxyUrlError::Path(shown));
         }
         let (credentials, host_port) = match rest.rsplit_once('@') {
             Some((auth, host_port)) => {
+                let malformed = || ProxyUrlError::Credentials(shown.clone());
                 let (user, pass) = auth
                     .split_once(':')
                     .filter(|(user, _)| !user.is_empty())
-                    .ok_or_else(|| ProxyUrlError::Credentials(text.to_owned()))?;
-                (Some((user.to_owned(), pass.to_owned())), host_port)
+                    .ok_or_else(malformed)?;
+                let user = percent_decode(user).ok_or_else(malformed)?;
+                let pass = percent_decode(pass).ok_or_else(malformed)?;
+                (Some((user, pass)), host_port)
             }
             None => (None, rest),
         };
-        let (host, port) = split_host_port(host_port, text)?;
+        let (host, port) = split_host_port(host_port, &shown)?;
         let port = match port {
             Some(port) => port
                 .parse::<u16>()
                 .ok()
                 .filter(|p| *p != 0)
-                .ok_or_else(|| ProxyUrlError::Port(text.to_owned()))?,
+                .ok_or_else(|| ProxyUrlError::Port(shown.clone()))?,
             None => scheme.default_port(),
         };
         let valid_host = !host.is_empty()
@@ -187,7 +191,7 @@ impl ProxyUrl {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
         if !valid_host {
-            return Err(ProxyUrlError::Host(text.to_owned()));
+            return Err(ProxyUrlError::Host(shown));
         }
         Ok(Self {
             scheme,
@@ -230,7 +234,7 @@ impl ProxyUrl {
         let auth = self
             .credentials
             .as_ref()
-            .map(|(user, _)| format!("{user}:***@"))
+            .map(|(user, _)| format!("{}:***@", percent_encode(user)))
             .unwrap_or_default();
         format!("{}://{auth}{}", self.scheme.as_str(), self.authority())
     }
@@ -246,7 +250,7 @@ impl ProxyUrl {
         let auth = self
             .credentials
             .as_ref()
-            .map(|(user, pass)| format!("{user}:{pass}@"))
+            .map(|(user, pass)| format!("{}:{}@", percent_encode(user), percent_encode(pass)))
             .unwrap_or_default();
         format!("{}://{auth}{}", self.scheme.as_str(), self.authority())
     }
@@ -254,27 +258,68 @@ impl ProxyUrl {
 
 fn split_host_port<'a>(
     host_port: &'a str,
-    text: &str,
+    shown: &str,
 ) -> Result<(&'a str, Option<&'a str>), ProxyUrlError> {
+    let bad_host = || ProxyUrlError::Host(shown.to_owned());
     if let Some(bracketed) = host_port.strip_prefix('[') {
-        let (host, after) = bracketed
-            .split_once(']')
-            .ok_or_else(|| ProxyUrlError::Host(text.to_owned()))?;
+        let (host, after) = bracketed.split_once(']').ok_or_else(bad_host)?;
         if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(ProxyUrlError::Host(text.to_owned()));
+            return Err(bad_host());
         }
         return match after {
             "" => Ok((host, None)),
             _ => after
                 .strip_prefix(':')
                 .map(|port| (host, Some(port)))
-                .ok_or_else(|| ProxyUrlError::Port(text.to_owned())),
+                .ok_or_else(|| ProxyUrlError::Port(shown.to_owned())),
         };
     }
-    Ok(match host_port.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (host_port, None),
-    })
+    match host_port.rsplit_once(':') {
+        Some((host, _)) if host.contains(':') => Err(bad_host()),
+        Some((host, port)) => Ok((host, Some(port))),
+        None => Ok((host_port, None)),
+    }
+}
+
+fn redact_userinfo(text: &str) -> String {
+    let (prefix, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), text),
+    };
+    match rest.rsplit_once('@') {
+        Some((_, host)) => format!("{prefix}***@{host}"),
+        None => text.to_owned(),
+    }
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let mut byte = [0u8; 1];
+            hex::decode_to_slice(bytes.get(index + 1..index + 3)?, &mut byte).ok()?;
+            out.push(byte[0]);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 impl fmt::Display for ProxyUrl {
@@ -477,10 +522,18 @@ pub struct Desired {
     pub fresh_ca: CaId,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeLegacy {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_ca_sha256: Option<Digest>,
+    #[serde(alias = "legacy_ca_sha256", default = "crate::legacy::legacy_ca_sha256")]
+    pub ca_sha256: Digest,
+}
+
+impl Default for PurgeLegacy {
+    fn default() -> Self {
+        Self {
+            ca_sha256: crate::legacy::legacy_ca_sha256(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +553,10 @@ impl Snapshot {
             && self.trusted_cas.is_empty()
             && self.helper_sha256.is_none()
     }
+
+    pub fn is_drifted(&self) -> bool {
+        self.committed.is_none() && self.job_loaded
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,6 +566,15 @@ pub enum Target {
     Active(Box<Desired>),
     Restore(Box<Snapshot>),
     PurgeLegacy(PurgeLegacy),
+}
+
+impl Target {
+    pub fn legacy_ca_sha256(&self) -> Option<Digest> {
+        match self {
+            Target::PurgeLegacy(purge) => Some(purge.ca_sha256),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,7 +766,7 @@ mod tests {
         assert_eq!(url.scheme(), ProxyScheme::Socks5h);
         assert_eq!(url.host(), "proxy.example");
         assert_eq!(url.port(), 1086);
-        assert_eq!(url.credentials(), Some(("user", "p%40ss")));
+        assert_eq!(url.credentials(), Some(("user", "p@ss")));
         assert_eq!(url.redacted(), "socks5h://user:***@proxy.example:1086");
         assert_eq!(
             serde_json::to_string(&url).unwrap(),
@@ -724,9 +790,60 @@ mod tests {
             "http://:pw@host:1",
             "http://[zz]:1",
             "http://bad_host:1",
+            "http://::1:7890",
+            "http://::1",
+            "socks5://fe80::1:1080",
+            "http://user:p%zzss@host:1",
+            "http://user:p%4@host:1",
+            "http://us%ffer:pw@host:1",
         ] {
             assert!(ProxyUrl::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn proxy_credentials_are_percent_decoded_and_reencoded() {
+        let url = ProxyUrl::parse("http://al%69ce:p%40ss%3Aw0rd%2F%25@127.0.0.1:7890").unwrap();
+        assert_eq!(url.credentials(), Some(("alice", "p@ss:w0rd/%")));
+        assert_eq!(url.to_url(), "http://alice:p%40ss%3Aw0rd%2F%25@127.0.0.1:7890");
+        assert_eq!(ProxyUrl::parse(&url.to_url()).unwrap(), url);
+        assert_eq!(url.redacted(), "http://alice:***@127.0.0.1:7890");
+        assert_eq!(
+            ProxyUrl::parse("http://[::1]:7890").unwrap().ip(),
+            Some("::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn proxy_errors_never_echo_the_password() {
+        for bad in [
+            "http://alice:Sup3rSecret@host:0",
+            "http://alice:Sup3r%zzSecret@host:1",
+            "http://alice:Sup3rSecret@::1:7890",
+            "ftp://alice:Sup3rSecret@host:1",
+        ] {
+            let message = ProxyUrl::parse(bad).unwrap_err().to_string();
+            assert!(!message.contains("Sup3r"), "{message}");
+            assert!(message.contains("***@"), "{message}");
+        }
+    }
+
+    #[test]
+    fn purge_target_keeps_the_override_digest_through_txn_json() {
+        let custom = Digest::of(b"custom");
+        let goal = TxnGoal::PurgeLegacy(PurgeLegacy { ca_sha256: custom });
+        let json = serde_json::to_value(&goal).unwrap();
+        assert_eq!(serde_json::from_value::<TxnGoal>(json).unwrap(), goal);
+        let old = serde_json::json!({"kind": "purge-legacy", "legacy_ca_sha256": custom});
+        assert_eq!(serde_json::from_value::<TxnGoal>(old).unwrap(), goal);
+        let bare = serde_json::json!({"kind": "purge-legacy"});
+        assert_eq!(
+            serde_json::from_value::<TxnGoal>(bare).unwrap(),
+            TxnGoal::PurgeLegacy(PurgeLegacy::default())
+        );
+        assert_eq!(PurgeLegacy::default().ca_sha256, crate::legacy::legacy_ca_sha256());
+        assert_eq!(Target::PurgeLegacy(PurgeLegacy { ca_sha256: custom }).legacy_ca_sha256(), Some(custom));
+        assert_eq!(Target::Dormant.legacy_ca_sha256(), None);
     }
 
     #[test]

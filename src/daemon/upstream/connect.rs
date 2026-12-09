@@ -764,6 +764,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_connect_sends_percent_decoded_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let url = crate::domain::ProxyUrl::parse(&format!("http://alice:p%40ss%3Aw0rd@{addr}")).unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        http_connect(&mut stream, "daily-cloudcode-pa.googleapis.com:443", url.credentials())
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        let encoded = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Proxy-Authorization: Basic "))
+            .unwrap();
+        assert_eq!(BASE64.decode(encoded.trim()).unwrap(), b"alice:p@ss:w0rd");
+    }
+
+    #[tokio::test]
     async fn happy_eyeballs_skips_dead_addresses() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = listener.local_addr().unwrap();

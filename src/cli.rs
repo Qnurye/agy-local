@@ -21,7 +21,7 @@ use crate::pki::RENEW_BEFORE_DAYS;
 use crate::reconcile::{EngineError, FailureKind, Outcome, Request, converge};
 use crate::system::dns_cache::{SystemDns, resolves_to_loopback_pair};
 use crate::system::keychain::{KeychainCert, SystemKeychain};
-use crate::system::lock::{self, LockError};
+use crate::system::lock::{self, LockError, LockGuard};
 use crate::system::privilege::{self, ElevationError};
 use crate::system::process::SystemProcesses;
 use crate::system::{DnsCache, Keychain, Layout, ProcessInspector, RealSystem, SysError};
@@ -265,11 +265,11 @@ fn elevate(args: &ElevatedArgs, command: &str) -> Privilege {
     }
 }
 
-fn with_lock(layout: &Layout, json: bool, command: &str, body: impl FnOnce() -> Exit) -> Exit {
+fn with_lock(layout: &Layout, json: bool, command: &str, body: impl FnOnce(&LockGuard) -> Exit) -> Exit {
     let waiting = || say("waiting for another agy-local command to finish");
     match lock::acquire(&layout.lock, lock::BUSY_AFTER, &waiting) {
         Ok(guard) => {
-            let exit = body();
+            let exit = body(&guard);
             drop(guard);
             exit
         }
@@ -278,7 +278,7 @@ fn with_lock(layout: &Layout, json: bool, command: &str, body: impl FnOnce() -> 
     }
 }
 
-fn engine(layout: &Layout, command: TxnCommand, target: Target, legacy_override: Option<Digest>) -> Result<Outcome, EngineError> {
+fn engine(layout: &Layout, command: TxnCommand, target: Target) -> Result<Outcome, EngineError> {
     let system = RealSystem::new(layout.clone());
     let progress = |line: &str| eprintln!("{line}");
     let exe = self_exe().map_err(SysError::from)?;
@@ -289,9 +289,16 @@ fn engine(layout: &Layout, command: TxnCommand, target: Target, legacy_override:
             command,
             target,
             now: OffsetDateTime::now_utc(),
-            legacy_override,
         },
     )
+}
+
+pub fn exit_for_outcome(outcome: &Outcome) -> Exit {
+    if outcome.residue.is_empty() {
+        Exit::OK
+    } else {
+        Exit::ROLLBACK_INCOMPLETE
+    }
 }
 
 pub fn exit_for(error: &EngineError) -> Exit {
@@ -335,7 +342,7 @@ fn warn_all(outcome: &Outcome) {
         say(&format!("warning: {warning}"));
     }
     for note in &outcome.residue {
-        say(&format!("note: {note}"));
+        say(&format!("residue: {note}"));
     }
 }
 
@@ -362,7 +369,7 @@ fn post_start_notices(layout: &Layout, outcome: &Outcome, purging: bool) {
 }
 
 fn purge_after(layout: &Layout, json: bool, command: &str) -> Result<Outcome, Exit> {
-    engine(layout, TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy::default()), None)
+    engine(layout, TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy::default()))
         .inspect(warn_all)
         .map_err(|error| engine_failure(json, command, &error))
 }
@@ -381,8 +388,8 @@ fn start(args: StartArgs) -> Exit {
         return exit;
     }
     let layout = Layout::system();
-    with_lock(&layout, json, "start", || {
-        let outcome = match engine(&layout, TxnCommand::Start, Target::Active(Box::new(desired.clone())), None) {
+    with_lock(&layout, json, "start", |_| {
+        let outcome = match engine(&layout, TxnCommand::Start, Target::Active(Box::new(desired.clone()))) {
             Ok(outcome) => outcome,
             Err(error) => return engine_failure(json, "start", &error),
         };
@@ -410,6 +417,7 @@ fn start(args: StartArgs) -> Exit {
                 "upstream": desired.upstream.mode(),
                 "executed": outcome.report.executed,
                 "warnings": outcome.report.warnings,
+                "residue": outcome.residue,
                 "legacy_present": outcome.legacy.present(),
                 "legacy_purged": purged.map(|p| p.report.executed),
                 "response": response_value(response),
@@ -425,25 +433,29 @@ fn start(args: StartArgs) -> Exit {
 
 fn summary(json: bool, command: &str, outcome: &Outcome, extra: Value) -> Exit {
     warn_all(outcome);
+    let exit = exit_for_outcome(outcome);
     if json {
         let mut value = json!({
-            "ok": true,
+            "ok": exit == Exit::OK,
             "command": command,
-            "exit": Exit::OK.name(),
+            "exit": exit.name(),
+            "code": exit.0,
             "executed": outcome.report.executed,
             "warnings": outcome.report.warnings,
-            "notes": outcome.residue,
+            "residue": outcome.residue,
         });
         if let (Value::Object(map), Value::Object(more)) = (&mut value, extra) {
             map.extend(more);
         }
         emit_json(&value);
+    } else if exit != Exit::OK {
+        say(&format!("{command}: incomplete; the residue above needs manual attention"));
     } else if outcome.report.executed.is_empty() {
         say(&format!("{command}: nothing to change"));
     } else {
         say(&format!("{command}: done ({})", outcome.report.executed.join(", ")));
     }
-    Exit::OK
+    exit
 }
 
 fn stop(args: ElevatedArgs) -> Exit {
@@ -451,8 +463,8 @@ fn stop(args: ElevatedArgs) -> Exit {
         return exit;
     }
     let layout = Layout::system();
-    with_lock(&layout, args.json, "stop", || {
-        match engine(&layout, TxnCommand::Stop, Target::Dormant, None) {
+    with_lock(&layout, args.json, "stop", |_| {
+        match engine(&layout, TxnCommand::Stop, Target::Dormant) {
             Ok(outcome) => summary(args.json, "stop", &outcome, json!({})),
             Err(error) => engine_failure(args.json, "stop", &error),
         }
@@ -475,7 +487,7 @@ fn uninstall(args: UninstallArgs) -> Exit {
         return exit;
     }
     let layout = Layout::system();
-    let exit = with_lock(&layout, json, "uninstall", || {
+    with_lock(&layout, json, "uninstall", |guard| {
         let purged = if args.purge_legacy {
             match purge_after(&layout, json, "uninstall") {
                 Ok(purged) => Some(purged.report.executed),
@@ -484,36 +496,33 @@ fn uninstall(args: UninstallArgs) -> Exit {
         } else {
             None
         };
-        match engine(&layout, TxnCommand::Uninstall, Target::Absent, None) {
-            Ok(outcome) => {
-                remove_installed_cli(&layout);
-                summary(json, "uninstall", &outcome, json!({ "legacy_purged": purged }))
-            }
+        let exit = match engine(&layout, TxnCommand::Uninstall, Target::Absent) {
+            Ok(outcome) => summary(json, "uninstall", &outcome, json!({ "legacy_purged": purged })),
             Err(error) => engine_failure(json, "uninstall", &error),
+        };
+        if exit == Exit::OK {
+            remove_installed_cli(&layout);
+            if let Err(error) = guard.unlink() {
+                say(&format!("could not remove {}: {error}", layout.lock.display()));
+            }
         }
-    });
-    if exit == Exit::OK {
-        let _ = fs::remove_file(&layout.lock);
-    }
-    exit
+        exit
+    })
 }
 
 fn purge_legacy(args: PurgeArgs) -> Exit {
     let json = args.elevated.json;
-    let override_sha = match args.legacy_ca_sha256.as_deref().map(str::parse::<Digest>) {
-        Some(Ok(sha)) => Some(sha),
+    let purge = match args.legacy_ca_sha256.as_deref().map(str::parse::<Digest>) {
+        Some(Ok(ca_sha256)) => PurgeLegacy { ca_sha256 },
         Some(Err(_)) => return fail_usage(json, "purge-legacy", "--legacy-ca-sha256 must be 64 hexadecimal characters"),
-        None => None,
+        None => PurgeLegacy::default(),
     };
     if let Privilege::Delegated(exit) = elevate(&args.elevated, "purge-legacy") {
         return exit;
     }
     let layout = Layout::system();
-    with_lock(&layout, json, "purge-legacy", || {
-        let target = Target::PurgeLegacy(PurgeLegacy {
-            legacy_ca_sha256: override_sha,
-        });
-        match engine(&layout, TxnCommand::PurgeLegacy, target, override_sha) {
+    with_lock(&layout, json, "purge-legacy", |_| {
+        match engine(&layout, TxnCommand::PurgeLegacy, Target::PurgeLegacy(purge)) {
             Ok(outcome) => {
                 for note in outcome.legacy.residue() {
                     say(&note);
@@ -600,6 +609,7 @@ pub fn assess(o: &Observation) -> Assessment {
         }
     };
     let block = block_of(&o.hosts);
+    let has_block = o.hosts.as_ref().is_ok_and(HostsDocument::has_block);
     if let Err(error) = &o.hosts {
         issues.push(format!("/etc/hosts cannot be parsed: {error}"));
     }
@@ -607,7 +617,7 @@ pub fn assess(o: &Observation) -> Assessment {
         Ok(daemon) => daemon,
         Err(error) => {
             issues.push(format!("daemon is not reachable: {error}"));
-            if block.is_some() {
+            if has_block {
                 issues.push("/etc/hosts still sends managed hosts to loopback while nothing serves them; run `agy-local start` or `agy-local stop`".to_owned());
             }
             return Assessment {
@@ -629,11 +639,13 @@ pub fn assess(o: &Observation) -> Assessment {
                 issues.push("daemon payload differs from state.json".to_owned());
             }
             match &block {
-                None => issues.push("/etc/hosts has no agy-local managed block; Antigravity bypasses the local endpoint".to_owned()),
-                Some(hosts) if !hosts.same_set(&config.hosts) => {
-                    issues.push(format!("/etc/hosts manages {:?} but state.json expects {:?}", hosts.to_strings(), config.hosts.to_strings()));
-                }
-                Some(_) => {}
+                None if !has_block => issues.push("/etc/hosts has no agy-local managed block; Antigravity bypasses the local endpoint".to_owned()),
+                Some(hosts) if hosts.same_set(&config.hosts) => {}
+                mapped => issues.push(format!(
+                    "/etc/hosts managed block maps {:?} to both 127.0.0.1 and ::1 but state.json expects {:?}; run `agy-local start` to rewrite it",
+                    mapped.as_ref().map(ManagedHosts::to_strings).unwrap_or_default(),
+                    config.hosts.to_strings()
+                )),
             }
             if let Ok(certs) = &o.keychain
                 && !certs.iter().any(|c| c.sha256 == config.tls.ca_sha256)
@@ -1104,6 +1116,9 @@ mod tests {
         assert!(start(&["start", "--host", "Daily.example.com"]).unwrap_err().contains("lowercase"));
         assert!(start(&["start", "--host", "127.0.0.1"]).is_err());
         assert!(start(&["start", "--upstream-proxy", "ftp://x:1"]).is_err());
+        assert!(start(&["start", "--upstream-proxy", "http://u:p%zz@proxy.lan:1"]).unwrap_err().contains("credentials"));
+        assert!(!start(&["start", "--upstream-proxy", "http://u:s3cret%zz@proxy.lan:1"]).unwrap_err().contains("s3cret"));
+        assert!(start(&["start", "--upstream-proxy", "http://::1:7890"]).unwrap_err().contains("invalid host"));
         assert!(start(&["start", "--upstream-proxy", "http://daily-cloudcode-pa.googleapis.com:80"]).unwrap_err().contains("managed host"));
         assert!(start(&["start", "--payload", "/nonexistent/agy-local.json"]).is_err());
         assert_eq!(parse(&["start", "--tier", "free"]).unwrap_err().exit_code(), 2);
@@ -1230,6 +1245,13 @@ mod tests {
         let stopped = assess(&observation(Err("daemon control socket unavailable".into()), ACTIVE_HOSTS, true));
         assert_eq!(stopped.exit(), Exit::NOT_ACTIVE);
         assert!(stopped.issues.iter().any(|i| i.contains("loopback")));
+
+        let half = ACTIVE_HOSTS.replace("::1 daily-cloudcode-pa.googleapis.com\n", "");
+        let missing_v6 = assess(&observation(Ok(daemon(4, true)), &half, true));
+        assert_eq!(missing_v6.exit(), Exit::DEGRADED);
+        assert!(missing_v6.issues[0].contains("both 127.0.0.1 and ::1"), "{:?}", missing_v6.issues);
+        let half_stopped = assess(&observation(Err("down".into()), &half, true));
+        assert!(half_stopped.issues.iter().any(|i| i.contains("loopback")));
 
         let mut expiring = observation(Ok(daemon(4, true)), ACTIVE_HOSTS, true);
         expiring.committed = Ok(Some(config(4, expiring.now + time::Duration::days(10))));

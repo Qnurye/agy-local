@@ -1,6 +1,6 @@
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
@@ -20,6 +20,16 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct LockGuard {
     _fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl LockGuard {
+    pub fn unlink(&self) -> io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
 }
 
 pub fn acquire(path: &Path, timeout: Duration, on_wait: &dyn Fn()) -> Result<LockGuard, LockError> {
@@ -56,7 +66,10 @@ pub fn acquire(path: &Path, timeout: Duration, on_wait: &dyn Fn()) -> Result<Loc
         let held = rustix::fs::fstat(&fd).map_err(|e| io_error(e.into()))?;
         match rustix::fs::stat(path) {
             Ok(current) if current.st_ino == held.st_ino && current.st_dev == held.st_dev => {
-                return Ok(LockGuard { _fd: fd });
+                return Ok(LockGuard {
+                    _fd: fd,
+                    path: path.to_path_buf(),
+                });
             }
             Ok(_) | Err(rustix::io::Errno::NOENT) => continue,
             Err(e) => return Err(io_error(e.into())),
@@ -90,6 +103,31 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let second = acquire(&path, Duration::from_millis(450), &|| {}).unwrap();
         drop((first, second));
+    }
+
+    #[test]
+    fn unlinking_while_held_keeps_commands_serialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy-local.lock");
+        let uninstall = acquire(&path, BUSY_AFTER, &|| {}).unwrap();
+        let (acquired, wait) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let queued = path.clone();
+        let start = std::thread::spawn(move || {
+            let guard = acquire(&queued, BUSY_AFTER, &|| {}).unwrap();
+            acquired.send(()).unwrap();
+            hold.recv().unwrap();
+            drop(guard);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        uninstall.unlink().unwrap();
+        uninstall.unlink().unwrap();
+        drop(uninstall);
+        wait.recv().unwrap();
+        let third = acquire(&path, Duration::from_millis(600), &|| {});
+        release.send(()).unwrap();
+        start.join().unwrap();
+        assert!(matches!(third, Err(LockError::Busy(_))), "two commands held the lock at once");
     }
 
     #[test]

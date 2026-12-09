@@ -31,6 +31,7 @@ pub const LEGACY_LINE: &str = "192.168.31.22 daily-cloudcode-pa.googleapis.com";
 pub struct FakeDaemon {
     pub pid: u32,
     pub instance: String,
+    pub version: String,
     pub config: ServingConfig,
 }
 
@@ -48,6 +49,7 @@ pub struct State {
     pub next_pid: u32,
     pub ops: Vec<String>,
     pub trust_prompts: u32,
+    pub versions: BTreeMap<Vec<u8>, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +85,6 @@ pub fn start_request(desired: Desired) -> Request {
         command: TxnCommand::Start,
         target: Target::Active(Box::new(desired)),
         now: now(),
-        legacy_override: None,
     }
 }
 
@@ -92,7 +93,6 @@ pub fn request(command: TxnCommand, target: Target) -> Request {
         command,
         target,
         now: now(),
-        legacy_override: None,
     }
 }
 
@@ -191,6 +191,17 @@ impl World {
         self.state().ops.clone()
     }
 
+    pub fn label_build(&self, build: &[u8], version: &str) {
+        let mut state = self.state();
+        state.versions.insert(build.to_vec(), version.to_owned());
+        let helper = state.files.get(&self.layout.helper).map(|(bytes, _)| bytes.clone());
+        if helper.as_deref() == Some(build)
+            && let Some(daemon) = state.daemon.as_mut()
+        {
+            daemon.version = version.to_owned();
+        }
+    }
+
     pub fn machine<'a>(&'a self, progress: &'a dyn Fn(&str)) -> Machine<'a> {
         Machine {
             layout: self.layout.clone(),
@@ -245,10 +256,13 @@ impl World {
     }
 
     fn spawn(state: &mut State, layout: &Layout) {
-        let helper_ok = state
-            .files
-            .get(&layout.helper)
-            .is_some_and(|(bytes, _)| !bytes.windows(6).any(|w| w == b"broken"));
+        let helper = state.files.get(&layout.helper).map(|(bytes, _)| bytes.clone());
+        let helper_ok = helper
+            .as_ref()
+            .is_some_and(|bytes| !bytes.windows(6).any(|w| w == b"broken"));
+        let version = helper
+            .and_then(|bytes| state.versions.get(&bytes).cloned())
+            .unwrap_or_else(|| agy_local::version().to_owned());
         let config = state
             .files
             .get(&layout.state())
@@ -262,6 +276,7 @@ impl World {
                 Some(FakeDaemon {
                     pid: state.next_pid,
                     instance: hex::encode(nonce),
+                    version,
                     config,
                 })
             }
@@ -469,7 +484,7 @@ impl DaemonControl for World {
         })?;
         let config = &daemon.config;
         Ok(DaemonStatus {
-            version: agy_local::version().to_owned(),
+            version: daemon.version.clone(),
             pid: daemon.pid,
             instance: daemon.instance.clone(),
             started_at: now(),

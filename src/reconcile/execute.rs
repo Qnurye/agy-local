@@ -26,9 +26,12 @@ pub enum StepFailure {
     Pki(#[from] PkiError),
     #[error(transparent)]
     Hosts(#[from] HostsError),
-    #[error("daemon did not report version {version} at generation {generation} within {waited:?}")]
+    #[error(
+        "daemon did not report {}generation {generation} within {waited:?}",
+        .version.as_deref().map(|v| format!("version {v} at ")).unwrap_or_default()
+    )]
     Unhealthy {
-        version: &'static str,
+        version: Option<String>,
         generation: Generation,
         waited: Duration,
     },
@@ -172,7 +175,10 @@ impl<'m, 'a> Executor<'m, 'a> {
             Step::Kickstart => m.launchd.kickstart()?,
             Step::Bootout => m.launchd.bootout()?,
             Step::RemovePlist => files.remove(&layout.plist)?,
-            Step::WaitHealthy(generation) => self.wait_healthy(*generation)?,
+            Step::WaitHealthy {
+                generation,
+                expected_version,
+            } => self.wait_healthy(*generation, expected_version.as_deref())?,
             Step::Reload(generation) => {
                 let confirmed = m.daemon.reload(*generation).map_err(SysError::from)?;
                 if confirmed != *generation {
@@ -297,19 +303,19 @@ impl<'m, 'a> Executor<'m, 'a> {
         Ok(())
     }
 
-    fn wait_healthy(&self, generation: Generation) -> Result<(), StepFailure> {
+    fn wait_healthy(&self, generation: Generation, version: Option<&str>) -> Result<(), StepFailure> {
         let timing = self.m.timing;
         let started = Instant::now();
         loop {
             let healthy = self.m.daemon.status().is_ok_and(|status| {
-                status.version == crate::version() && status.generation == generation
+                status.generation == generation && version.is_none_or(|v| status.version == v)
             });
             if healthy {
                 return Ok(());
             }
             if started.elapsed() >= timing.health_timeout {
                 return Err(StepFailure::Unhealthy {
-                    version: crate::version(),
+                    version: version.map(str::to_owned),
                     generation,
                     waited: started.elapsed(),
                 });

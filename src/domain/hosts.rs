@@ -71,6 +71,8 @@ impl<'de> Deserialize<'de> for HostsLine {
 pub struct HostsView {
     pub block: Option<ManagedHosts>,
     pub disabled: BTreeSet<HostsLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_newline: Option<bool>,
 }
 
 impl HostsView {
@@ -249,29 +251,52 @@ impl HostsDocument {
     }
 
     pub fn view(&self) -> HostsView {
-        let has_block = self.lines.iter().any(|l| l.kind == Kind::BlockBegin);
-        let mut hosts = Vec::new();
+        let mut order: Vec<Hostname> = Vec::new();
+        let mut families: Vec<[bool; 2]> = Vec::new();
         for line in self.lines.iter().filter(|l| l.kind == Kind::BlockBody) {
             let fields = fields(line.content());
-            if fields.len() >= 2 && LOOPBACK_ADDRESSES.iter().any(|a| fields[0] == a.as_bytes()) {
-                for name in &fields[1..] {
-                    if let Some(host) = std::str::from_utf8(name)
-                        .ok()
-                        .and_then(|n| Hostname::parse(n).ok())
-                    {
-                        hosts.push(host);
+            let Some(family) = fields
+                .first()
+                .and_then(|address| LOOPBACK_ADDRESSES.iter().position(|a| *address == a.as_bytes()))
+            else {
+                continue;
+            };
+            for name in fields.iter().skip(1) {
+                let Some(host) = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|n| Hostname::parse(n).ok())
+                else {
+                    continue;
+                };
+                let slot = match order.iter().position(|known| *known == host) {
+                    Some(slot) => slot,
+                    None => {
+                        order.push(host);
+                        families.push([false; 2]);
+                        order.len() - 1
                     }
-                }
+                };
+                families[slot][family] = true;
             }
         }
+        let complete: Vec<Hostname> = order
+            .into_iter()
+            .zip(families)
+            .filter(|(_, seen)| seen.iter().all(|s| *s))
+            .map(|(host, _)| host)
+            .collect();
         HostsView {
-            block: has_block.then(|| ManagedHosts::new(hosts).ok()).flatten(),
+            block: self
+                .has_block()
+                .then(|| ManagedHosts::new(complete).ok())
+                .flatten(),
             disabled: self
                 .lines
                 .iter()
                 .filter(|l| l.kind == Kind::Disabled)
                 .map(|l| HostsLine::new(l.disabled_inner()))
                 .collect(),
+            trailing_newline: Some(self.trailing_newline),
         }
     }
 
@@ -322,6 +347,7 @@ impl HostsDocument {
         Ok(HostsView {
             block: Some(hosts.clone()),
             disabled,
+            trailing_newline: None,
         })
     }
 
@@ -355,11 +381,16 @@ impl HostsDocument {
                 }
             }
         }
-        let mut trailing = self.trailing_newline;
-        if let (Some(block), false) = (&block, placed) {
-            out.extend(block.iter().cloned());
-            trailing = true;
-        }
+        let appended = match (&block, placed) {
+            (Some(block), false) => {
+                out.extend(block.iter().cloned());
+                true
+            }
+            _ => false,
+        };
+        let trailing = view
+            .trailing_newline
+            .unwrap_or(self.trailing_newline || appended);
         join(out, trailing)
     }
 
@@ -474,6 +505,34 @@ mod tests {
                 "192.168.31.22 daily-cloudcode-pa.googleapis.com"
             )]
         );
+    }
+
+    #[test]
+    fn view_requires_both_loopback_families_per_host() {
+        let partial = "# BEGIN agy-local managed block\n127.0.0.1\tdaily-cloudcode-pa.googleapis.com\n# END agy-local managed block\n";
+        assert_eq!(doc(partial).view().block, None);
+        assert!(doc(partial).has_block());
+        let mixed = "# BEGIN agy-local managed block\n127.0.0.1\ta.example.com b.example.com\n::1\tb.example.com\n::1\ta.example.com\n127.0.0.1\tc.example.com\n# END agy-local managed block\n";
+        let block = doc(mixed).view().block.unwrap();
+        assert_eq!(block.to_strings(), ["a.example.com", "b.example.com"]);
+        let wanted = ManagedHosts::default();
+        assert!(doc(partial).needs(&doc(partial).active_view(&wanted, false).unwrap()));
+    }
+
+    #[test]
+    fn view_round_trips_the_trailing_newline_exactly() {
+        for original in ["127.0.0.1 localhost", "127.0.0.1 localhost\n", ""] {
+            let before = doc(original);
+            let captured = before.view();
+            let active = before.active_view(&ManagedHosts::default(), false).unwrap();
+            let switched = HostsDocument::parse(&before.render(&active)).unwrap();
+            assert!(switched.bytes().ends_with(b"# END agy-local managed block\n"));
+            assert_eq!(switched.render(&captured), original.as_bytes(), "{original:?}");
+            let json = serde_json::to_string(&captured).unwrap();
+            assert_eq!(serde_json::from_str::<HostsView>(&json).unwrap(), captured);
+        }
+        let legacy: HostsView = serde_json::from_str(r#"{"block":null,"disabled":[]}"#).unwrap();
+        assert_eq!(legacy.trailing_newline, None);
     }
 
     #[test]

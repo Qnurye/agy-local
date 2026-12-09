@@ -3,8 +3,16 @@
 mod common;
 
 use agy_local::domain::{Target, Tier, TxnCommand};
+use std::sync::{Mutex, MutexGuard};
+
 use agy_local::reconcile::{EngineError, StepFailure};
 use common::*;
+
+static ENVIRONMENT: Mutex<()> = Mutex::new(());
+
+fn exclusive() -> MutexGuard<'static, ()> {
+    ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn inject(step: Option<&str>) {
     match step {
@@ -26,6 +34,7 @@ fn expect_injected(result: Result<agy_local::reconcile::Outcome, EngineError>, s
 
 #[test]
 fn agy_local_fault_rolls_back_every_step_and_preserves_live_instances() {
+    let _environment = exclusive();
     let cold_start = [
         "preflight-ports",
         "ensure-dirs",
@@ -81,4 +90,22 @@ fn agy_local_fault_rolls_back_every_step_and_preserves_live_instances() {
     inject(None);
     assert!(world.converge(&request(TxnCommand::Stop, Target::Dormant)).is_ok());
     assert!(!world.state().loaded);
+}
+
+#[test]
+fn injected_post_commit_cleanup_faults_never_roll_back() {
+    let _environment = exclusive();
+    for step in ["retire-ca", "prune-tls"] {
+        let world = World::absent(MACOS_HOSTS);
+        world.start(Tier::Ultra);
+        let mut rotate = start_request(desired(Tier::Pro));
+        rotate.now = now() + time::Duration::days(370);
+        inject(Some(step));
+        let outcome = world.converge(&rotate);
+        inject(None);
+        let outcome = outcome.unwrap_or_else(|e| panic!("{step}: {e}"));
+        assert!(outcome.residue.iter().any(|note| note.contains(step)), "{step}: {:?}", outcome.residue);
+        assert_eq!(world.committed().unwrap().generation.get(), 2, "{step}");
+        assert_eq!(world.daemon().unwrap().config.tier(), Tier::Pro, "{step}");
+    }
 }

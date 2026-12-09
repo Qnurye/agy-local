@@ -1,6 +1,10 @@
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use rustix::fs::{Mode, OFlags};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,7 +65,7 @@ pub enum PayloadSource {
 pub enum PayloadError {
     #[error("cannot read payload file {path}: {message}")]
     Unreadable { path: PathBuf, message: String },
-    #[error("payload is {size} bytes, above the {MAX_PAYLOAD_BYTES} byte limit")]
+    #[error("payload is at least {size} bytes, above the {MAX_PAYLOAD_BYTES} byte limit")]
     TooLarge { size: usize },
     #[error("payload is not valid UTF-8")]
     NotUtf8,
@@ -97,17 +101,24 @@ impl Payload {
     }
 
     pub fn from_file(path: &Path, tier: Tier) -> Result<Self, PayloadError> {
-        let unreadable = |message: String| PayloadError::Unreadable {
+        let unreadable = |error: std::io::Error| PayloadError::Unreadable {
             path: path.to_path_buf(),
-            message,
+            message: error.to_string(),
         };
-        let metadata = std::fs::metadata(path).map_err(|e| unreadable(e.to_string()))?;
-        if metadata.len() > MAX_PAYLOAD_BYTES as u64 {
+        let file = open_without_blocking(path).map_err(unreadable)?;
+        let metadata = file.metadata().map_err(unreadable)?;
+        if metadata.is_file() && metadata.len() > MAX_PAYLOAD_BYTES as u64 {
             return Err(PayloadError::TooLarge {
-                size: metadata.len() as usize,
+                size: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
             });
         }
-        let bytes = std::fs::read(path).map_err(|e| unreadable(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
+        if bytes.len() > MAX_PAYLOAD_BYTES {
+            return Err(PayloadError::TooLarge { size: bytes.len() });
+        }
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         Self::from_file_bytes(bytes, canonical, tier)
     }
@@ -205,6 +216,17 @@ fn nested_id(value: Option<&Value>) -> Option<&str> {
         .get("id")?
         .as_str()
         .filter(|id| !id.trim().is_empty())
+}
+
+fn open_without_blocking(path: &Path) -> std::io::Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags - OFlags::NONBLOCK)?;
+    Ok(File::from(fd))
 }
 
 #[cfg(test)]
@@ -309,6 +331,51 @@ mod tests {
         assert_eq!(payload.expected_paid_tier_id(), "g1-pro-tier");
         let missing = Payload::from_file(&dir.path().join("nope.json"), Tier::Ultra).unwrap_err();
         assert!(matches!(missing, PayloadError::Unreadable { .. }));
+    }
+
+    fn within(limit: std::time::Duration, path: PathBuf) -> Result<Payload, PayloadError> {
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(Payload::from_file(&path, Tier::Ultra)));
+        outcome.recv_timeout(limit).expect("payload read must not block")
+    }
+
+    fn fifo(dir: &Path) -> PathBuf {
+        let path = dir.join("payload.fifo");
+        let status = std::process::Command::new("/usr/bin/mkfifo").arg(&path).status().unwrap();
+        assert!(status.success());
+        path
+    }
+
+    #[test]
+    fn unbounded_character_devices_are_cut_off() {
+        let error = within(std::time::Duration::from_secs(10), PathBuf::from("/dev/zero")).unwrap_err();
+        assert_eq!(error, PayloadError::TooLarge { size: MAX_PAYLOAD_BYTES + 1 });
+        assert!(error.to_string().contains("at least"));
+    }
+
+    #[test]
+    fn oversized_fifo_streams_are_cut_off() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        let (opened, ready) = std::sync::mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(writer_path).unwrap();
+            opened.send(()).unwrap();
+            let _ = pipe.write_all(&vec![b' '; 70_000]);
+        });
+        ready.recv().unwrap();
+        let error = within(std::time::Duration::from_secs(10), path).unwrap_err();
+        assert_eq!(error, PayloadError::TooLarge { size: MAX_PAYLOAD_BYTES + 1 });
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn fifo_without_writer_fails_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        assert!(within(std::time::Duration::from_secs(10), path).is_err());
     }
 
     #[test]

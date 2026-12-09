@@ -2,8 +2,10 @@ mod common;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use agy_local::cli::{Exit, exit_for, exit_for_outcome};
 use agy_local::domain::{
-    CaState, Hostname, ManagedHosts, Payload, PurgeLegacy, Target, Tier, TxnCommand,
+    CaState, Hostname, ManagedHosts, OwnedCa, OwnedLedger, Payload, PurgeLegacy, Target, Tier,
+    TxnCommand,
 };
 use agy_local::reconcile::{EngineError, FailureKind, PlanError, observe, plan};
 use agy_local::system::FileMode;
@@ -319,11 +321,10 @@ fn purge_legacy_removes_only_exact_fingerprints() {
     world.put_file(&world.layout.legacy_ca_file, issued.ca_pem.as_bytes(), FileMode::PUBLIC);
     world.state().dirs.insert(world.layout.legacy_ca_file.parent().unwrap().to_path_buf());
 
-    let mut purge = request(
+    let purge = request(
         TxnCommand::PurgeLegacy,
-        Target::PurgeLegacy(PurgeLegacy { legacy_ca_sha256: Some(legacy_sha) }),
+        Target::PurgeLegacy(PurgeLegacy { ca_sha256: legacy_sha }),
     );
-    purge.legacy_override = Some(legacy_sha);
     let outcome = world.converge(&purge).unwrap();
     assert_eq!(
         outcome.report.executed,
@@ -469,4 +470,208 @@ fn daemon_crash_while_loaded_is_kickstarted() {
     );
     world.start(Tier::Ultra);
     assert!(world.daemon().is_some());
+}
+
+fn helper_upgrade_world() -> World {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    world.label_build(BUILD_A, "0.9.0");
+    world.put_file(std::path::Path::new(SELF_EXE), b"agy-local build B", FileMode::EXECUTABLE);
+    world
+}
+
+#[test]
+fn failed_upgrade_rolls_back_to_the_older_daemon_version_cleanly() {
+    let world = helper_upgrade_world();
+    world.fail("curl-real");
+    let error = world.converge(&start_request(desired(Tier::Ultra))).unwrap_err();
+    assert!(error.residue().is_empty(), "{:?}", error.residue());
+    assert_eq!(exit_for(&error), Exit::VERIFY_FAILED);
+    assert_eq!(world.file(&world.layout.helper).unwrap(), BUILD_A);
+    let daemon = world.daemon().unwrap();
+    assert_eq!((daemon.version.as_str(), daemon.config.generation.get()), ("0.9.0", 1));
+}
+
+#[test]
+fn failed_helper_install_never_restarts_the_older_daemon() {
+    let world = helper_upgrade_world();
+    let pid = world.daemon().unwrap().pid;
+    world.fail("write:dev.agy-local.daemon");
+    let error = world.converge(&start_request(desired(Tier::Pro))).unwrap_err();
+    assert!(error.residue().is_empty(), "{:?}", error.residue());
+    assert_eq!(world.daemon().unwrap().pid, pid);
+    assert!(!world.ops().iter().any(|op| op == "kickstart"));
+    assert!(world.file(&world.layout.helper_prev).is_none());
+}
+
+#[test]
+fn forward_upgrade_still_demands_the_cli_version() {
+    let world = helper_upgrade_world();
+    world.label_build(b"agy-local build B", "0.9.1");
+    let (step, kind, residue) = failed(world.converge(&start_request(desired(Tier::Ultra))));
+    assert_eq!((step.as_str(), kind), ("wait-healthy", FailureKind::DaemonUnhealthy));
+    assert!(residue.is_empty(), "{residue:?}");
+    assert_eq!(world.daemon().unwrap().version, "0.9.0");
+}
+
+#[test]
+fn rollback_from_drifted_state_keeps_the_loaded_daemon() {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    let state_json = world.layout.state();
+    world.state().files.remove(&state_json);
+    world.fail("curl-real");
+    let error = world.converge(&start_request(desired(Tier::Ultra))).unwrap_err();
+    assert!(error.residue().is_empty(), "{:?}", error.residue());
+    assert_eq!(exit_for(&error), Exit::VERIFY_FAILED);
+    assert!(world.state().loaded);
+    assert!(world.daemon().is_some());
+    assert!(world.file(&world.layout.plist).is_some());
+    assert!(world.hosts_text().contains("# BEGIN agy-local managed block"));
+    let serving = world.committed().unwrap();
+    assert_eq!(world.daemon().unwrap().config, serving);
+    assert!(world.state().keychain.contains_key(&serving.tls.ca_sha256));
+}
+
+#[test]
+fn rollback_from_drift_before_commit_leaves_the_daemon_alone() {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    let state_json = world.layout.state();
+    world.state().files.remove(&state_json);
+    let live = world.daemon().unwrap();
+    world.fail("verify-chain");
+    let error = world.converge(&start_request(desired(Tier::Ultra))).unwrap_err();
+    assert!(error.residue().is_empty(), "{:?}", error.residue());
+    let after = world.daemon().unwrap();
+    assert_eq!((after.pid, after.config), (live.pid, live.config.clone()));
+    assert!(world.file(&world.layout.leaf_cert(live.config.tls.id)).is_some());
+}
+
+#[test]
+fn post_commit_cleanup_failure_keeps_the_verified_switch() {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    let old_ca = world.ledger().cas[0].sha256;
+    let mut wanted = desired(Tier::Ultra);
+    wanted.hosts = ManagedHosts::new(vec![Hostname::parse("cloudcode-pa.googleapis.com").unwrap()]).unwrap();
+    world.fail("untrust");
+    let outcome = world.converge(&start_request(wanted)).unwrap();
+    assert_eq!(world.committed().unwrap().hosts.to_strings(), ["cloudcode-pa.googleapis.com"]);
+    assert!(outcome.residue.iter().any(|note| note.contains("retire-ca")), "{:?}", outcome.residue);
+    assert!(outcome.report.executed.contains(&"verify"));
+    assert!(world.file(&world.layout.txn()).is_none());
+    assert!(world.state().keychain.contains_key(&old_ca));
+
+    let again = world.converge(&start_request(desired_for(&world))).unwrap();
+    assert!(again.residue.is_empty(), "{:?}", again.residue);
+    assert!(!world.state().keychain.contains_key(&old_ca));
+
+    let mut rotate = start_request(desired(Tier::Pro));
+    rotate.target = Target::Active(Box::new(desired_for(&world)));
+    rotate.now = now() + time::Duration::days(370);
+    world.fail("untrust");
+    let rotated = world.converge(&rotate).unwrap();
+    assert!(!rotated.residue.is_empty());
+    assert_eq!(world.committed().unwrap().generation.get(), 3);
+}
+
+fn desired_for(world: &World) -> agy_local::domain::Desired {
+    let mut wanted = desired(Tier::Ultra);
+    wanted.hosts = world.committed().unwrap().hosts;
+    wanted
+}
+
+#[test]
+fn intent_only_ledger_entries_are_never_reused() {
+    let world = legacy_world();
+    world.start(Tier::Pro);
+    world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    let committed = world.committed().unwrap();
+    let ledger = OwnedLedger {
+        schema: 1,
+        cas: vec![OwnedCa {
+            id: committed.tls.id,
+            sha256: committed.tls.ca_sha256,
+            state: CaState::Intent,
+            recorded_at: now(),
+        }],
+    };
+    world.put_file(&world.layout.owned(), &serde_json::to_vec_pretty(&ledger).unwrap(), FileMode::PRIVATE);
+    let names = planned(&world, &Target::Active(Box::new(desired(Tier::Pro))));
+    assert!(names.contains(&"issue-pki") && names.contains(&"trust-ca"), "{names:?}");
+}
+
+#[test]
+fn purge_legacy_crash_recovery_keeps_the_override_digest() {
+    let world = legacy_world();
+    let default_sha = legacy::legacy_ca_sha256();
+    world.state().keychain.insert(
+        default_sha,
+        (legacy::LEGACY_CA_NAME.to_owned(), b"-----BEGIN CERTIFICATE-----\nDEFAULT\n-----END CERTIFICATE-----\n".to_vec()),
+    );
+    let custom = pki::issue(agy_local::domain::CaId::random(), &ManagedHosts::default(), now()).unwrap();
+    let custom_sha = world.trust(legacy::LEGACY_CA_NAME, custom.ca_pem.as_bytes());
+    world.crash_at("untrust");
+    let purge = request(TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy { ca_sha256: custom_sha }));
+    assert!(catch_unwind(AssertUnwindSafe(|| world.converge(&purge))).is_err());
+    assert!(world.file(&world.layout.txn()).is_some());
+
+    let outcome = world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert_eq!(outcome.recovered, Some(TxnCommand::PurgeLegacy));
+    assert!(!world.state().keychain.contains_key(&custom_sha));
+    assert!(world.state().keychain.contains_key(&default_sha));
+}
+
+#[test]
+fn forward_failure_on_an_absent_machine_leaves_no_state_dir() {
+    let world = legacy_world();
+    let issued = pki::issue(agy_local::domain::CaId::random(), &ManagedHosts::default(), now()).unwrap();
+    let sha = world.trust(legacy::LEGACY_CA_NAME, issued.ca_pem.as_bytes());
+    world.fail("untrust");
+    let purge = request(TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy { ca_sha256: sha }));
+    let error = world.converge(&purge).unwrap_err();
+    assert!(matches!(error, EngineError::Incomplete { .. }));
+    assert_eq!(exit_for(&error), Exit::ROLLBACK_INCOMPLETE);
+    assert!(!world.state().dirs.contains(&world.layout.state_dir));
+}
+
+#[test]
+fn forward_commands_with_residue_exit_rollback_incomplete() {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    let clean = world.converge(&request(TxnCommand::PurgeLegacy, Target::PurgeLegacy(PurgeLegacy::default()))).unwrap();
+    assert_eq!(exit_for_outcome(&clean), Exit::OK);
+    world.state().hosts.extend_from_slice(b"# BEGIN agy-local managed block\n");
+    let stop = world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert!(!stop.residue.is_empty());
+    assert_eq!(exit_for_outcome(&stop), Exit::ROLLBACK_INCOMPLETE);
+    let uninstall = world.converge(&request(TxnCommand::Uninstall, Target::Absent)).unwrap();
+    assert_eq!(exit_for_outcome(&uninstall), Exit::ROLLBACK_INCOMPLETE);
+    assert!(world.hosts_text().contains("127.0.0.1\tdaily-cloudcode-pa.googleapis.com"));
+}
+
+#[test]
+fn failed_first_start_restores_hosts_without_trailing_newline_byte_for_byte() {
+    let original = MACOS_HOSTS.trim_end_matches('\n');
+    let world = World::absent(original);
+    let before = world.fingerprint();
+    world.fail("curl-real");
+    let (step, _, residue) = failed(world.converge(&start_request(desired(Tier::Pro))));
+    assert_eq!(step, "verify");
+    assert!(residue.is_empty(), "{residue:?}");
+    assert_eq!(world.hosts_text(), original);
+    assert_eq!(world.fingerprint(), before);
+}
+
+#[test]
+fn incomplete_managed_block_is_rewritten_by_start() {
+    let world = legacy_world();
+    world.start(Tier::Ultra);
+    let half = world.hosts_text().replace("::1\tdaily-cloudcode-pa.googleapis.com\n", "");
+    world.state().hosts = half.into_bytes();
+    let names = planned(&world, &Target::Active(Box::new(desired(Tier::Ultra))));
+    assert!(names.contains(&"write-hosts"), "{names:?}");
+    world.start(Tier::Ultra);
+    assert!(world.hosts_text().contains("::1\tdaily-cloudcode-pa.googleapis.com\n"));
 }

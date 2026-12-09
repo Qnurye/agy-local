@@ -48,7 +48,10 @@ pub enum Step {
     Kickstart,
     Bootout,
     RemovePlist,
-    WaitHealthy(Generation),
+    WaitHealthy {
+        generation: Generation,
+        expected_version: Option<String>,
+    },
     Reload(Generation),
     ProbeLoopback(Check),
     WriteHosts(HostsView),
@@ -94,7 +97,7 @@ impl Step {
             Step::Kickstart => "kickstart",
             Step::Bootout => "bootout",
             Step::RemovePlist => "remove-plist",
-            Step::WaitHealthy(_) => "wait-healthy",
+            Step::WaitHealthy { .. } => "wait-healthy",
             Step::Reload(_) => "reload",
             Step::ProbeLoopback(_) => "probe-loopback",
             Step::WriteHosts(_) => "write-hosts",
@@ -121,7 +124,7 @@ impl Step {
             Step::InstallPlist
             | Step::Bootstrap
             | Step::Kickstart
-            | Step::WaitHealthy(_)
+            | Step::WaitHealthy { .. }
             | Step::Reload(_) => FailureKind::DaemonUnhealthy,
             Step::VerifyChain { .. }
             | Step::ProbeLoopback(_)
@@ -135,13 +138,25 @@ impl Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub steps: Vec<Step>,
+    pub cleanup: Vec<Step>,
     pub generation: Option<Generation>,
     pub residue: Vec<String>,
 }
 
 impl Plan {
     pub fn names(&self) -> Vec<&'static str> {
-        self.steps.iter().map(Step::name).collect()
+        self.steps.iter().chain(&self.cleanup).map(Step::name).collect()
+    }
+
+    pub fn all_steps(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().chain(&self.cleanup)
+    }
+}
+
+fn wait_for(generation: Generation, expected_version: Option<&str>) -> Step {
+    Step::WaitHealthy {
+        generation,
+        expected_version: expected_version.map(str::to_owned),
     }
 }
 
@@ -210,6 +225,7 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
         steps.push(Step::WriteHosts(HostsView {
             block: None,
             disabled: doc.view().disabled,
+            trailing_newline: None,
         }));
         steps.push(Step::FlushDns);
     }
@@ -250,19 +266,15 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
     }
 
     let running = healthy_generation(o);
+    let wait = wait_for(generation, Some(crate::version()));
     let daemon_changed = if !o.job_loaded {
-        steps.extend([Step::InstallPlist, Step::Bootstrap, Step::WaitHealthy(generation)]);
+        steps.extend([Step::InstallPlist, Step::Bootstrap, wait]);
         true
     } else if !o.plist_matches {
-        steps.extend([
-            Step::Bootout,
-            Step::InstallPlist,
-            Step::Bootstrap,
-            Step::WaitHealthy(generation),
-        ]);
+        steps.extend([Step::Bootout, Step::InstallPlist, Step::Bootstrap, wait]);
         true
     } else if helper_replaced || running.is_none() {
-        steps.extend([Step::Kickstart, Step::WaitHealthy(generation)]);
+        steps.extend([Step::Kickstart, wait]);
         true
     } else if running != Some(generation) {
         steps.push(Step::Reload(generation));
@@ -288,10 +300,11 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
         Step::VerifyRealPath(check),
     ]);
 
+    let mut cleanup = Vec::new();
     let keep_sha = reusable.as_ref().map(|t| t.ca_sha256);
     for ca in &o.ledger.cas {
         if Some(ca.sha256) != keep_sha {
-            steps.push(Step::RetireCa {
+            cleanup.push(Step::RetireCa {
                 sha256: ca.sha256,
                 id: ca.id,
             });
@@ -299,13 +312,14 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
     }
     let keep_id = reusable.as_ref().map(|t| t.id).unwrap_or(desired.fresh_ca);
     if o.tls_ids.iter().any(|id| *id != keep_id) {
-        steps.push(Step::PruneTls { keep: Some(keep_id) });
+        cleanup.push(Step::PruneTls { keep: Some(keep_id) });
     }
     if (helper_replaced && o.helper_sha256.is_some()) || o.helper_prev {
-        steps.push(Step::RemoveHelperPrev);
+        cleanup.push(Step::RemoveHelperPrev);
     }
     Ok(Plan {
         steps,
+        cleanup,
         generation: Some(generation),
         residue: Vec::new(),
     })
@@ -330,59 +344,53 @@ pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
         steps.push(Step::RestoreHelper);
     }
 
-    match &snapshot.committed {
-        None => {
-            if o.job_loaded {
-                steps.push(Step::Bootout);
-            }
-            if o.plist_present {
-                steps.push(Step::RemovePlist);
-            }
-            if o.state_file_present {
-                steps.push(Step::RemoveCommitted);
-            }
+    let serving = match &snapshot.committed {
+        Some(old) => Some(old.clone()),
+        None if snapshot.is_drifted() => o.committed.clone(),
+        None => None,
+    };
+    if let Some(old) = &snapshot.committed
+        && o.committed.as_ref() != Some(old)
+    {
+        steps.push(Step::RestoreCommitted(Box::new(old.clone())));
+    }
+    if !snapshot.job_loaded {
+        if o.job_loaded {
+            steps.push(Step::Bootout);
         }
-        Some(old) => {
-            if o.committed.as_ref() != Some(old) {
-                steps.push(Step::RestoreCommitted(Box::new(old.clone())));
-            }
-            if snapshot.job_loaded {
-                let running = healthy_generation(o);
-                if !o.job_loaded {
-                    steps.extend([
-                        Step::InstallPlist,
-                        Step::Bootstrap,
-                        Step::WaitHealthy(old.generation),
-                    ]);
-                } else if helper_restored || running.is_none() {
-                    steps.extend([Step::Kickstart, Step::WaitHealthy(old.generation)]);
-                } else if running != Some(old.generation) {
-                    steps.push(Step::Reload(old.generation));
-                }
-            } else {
-                if o.job_loaded {
-                    steps.push(Step::Bootout);
-                }
-                if o.plist_present {
-                    steps.push(Step::RemovePlist);
-                }
-            }
+        if o.plist_present {
+            steps.push(Step::RemovePlist);
         }
+    } else if let Some(config) = &serving {
+        let generation = config.generation;
+        let running = o.daemon.as_ref().map(|status| status.generation);
+        if !o.job_loaded {
+            steps.extend([Step::InstallPlist, Step::Bootstrap, wait_for(generation, None)]);
+        } else if helper_restored || running.is_none() {
+            steps.extend([Step::Kickstart, wait_for(generation, None)]);
+        } else if running != Some(generation) {
+            steps.push(Step::Reload(generation));
+        }
+    }
+    if serving.is_none() && o.state_file_present {
+        steps.push(Step::RemoveCommitted);
     }
 
     if snapshot.helper_sha256.is_none() && (o.helper_sha256.is_some() || o.helper_prev) {
         steps.push(Step::RemoveHelper);
     }
+    let serving_ca = serving.as_ref().map(|c| c.tls.ca_sha256);
     for ca in &o.ledger.cas {
-        if !snapshot.trusted_cas.contains(&ca.sha256) {
+        if !snapshot.trusted_cas.contains(&ca.sha256) && Some(ca.sha256) != serving_ca {
             steps.push(Step::RetireCa {
                 sha256: ca.sha256,
                 id: ca.id,
             });
         }
     }
-    let keep = snapshot.committed.as_ref().map(|c| c.tls.id);
-    if o.tls_ids.iter().any(|id| Some(*id) != keep) {
+    let keep = serving.as_ref().map(|c| c.tls.id);
+    let unknown_tls = snapshot.is_drifted() && serving.is_none();
+    if !unknown_tls && o.tls_ids.iter().any(|id| Some(*id) != keep) {
         steps.push(Step::PruneTls { keep });
     }
     if o.helper_prev && !helper_restored && snapshot.helper_sha256.is_some() {
@@ -401,7 +409,8 @@ pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
     }
     Plan {
         steps,
-        generation: snapshot.committed.as_ref().map(|c| c.generation),
+        cleanup: Vec::new(),
+        generation: serving.as_ref().map(|c| c.generation),
         residue,
     }
 }
@@ -430,6 +439,7 @@ fn plan_release(o: &Observed, uninstall: bool) -> Plan {
         }
         return Plan {
             steps,
+            cleanup: Vec::new(),
             generation: None,
             residue,
         };
@@ -454,6 +464,7 @@ fn plan_release(o: &Observed, uninstall: bool) -> Plan {
     }
     Plan {
         steps,
+        cleanup: Vec::new(),
         generation: None,
         residue,
     }
@@ -473,6 +484,7 @@ fn plan_purge_legacy(o: &Observed) -> Plan {
     }
     Plan {
         steps,
+        cleanup: Vec::new(),
         generation: None,
         residue: Vec::new(),
     }

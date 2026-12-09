@@ -41,10 +41,16 @@ pub fn differences(expected: &Snapshot, actual: &Snapshot) -> Vec<String> {
             actual.job_loaded, expected.job_loaded
         ));
     }
-    if expected.committed != actual.committed {
+    let drifted = expected.is_drifted();
+    if !drifted && expected.committed != actual.committed {
         out.push("state.json differs from the snapshot".to_owned());
     }
-    let want: BTreeSet<_> = expected.trusted_cas.iter().collect();
+    let serving_ca = actual
+        .committed
+        .as_ref()
+        .filter(|_| drifted)
+        .map(|config| config.tls.ca_sha256);
+    let want: BTreeSet<_> = expected.trusted_cas.iter().chain(serving_ca.as_ref()).collect();
     let have: BTreeSet<_> = actual.trusted_cas.iter().collect();
     for extra in have.difference(&want) {
         out.push(format!(

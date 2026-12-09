@@ -129,6 +129,25 @@ fn missing_trailing_newline_is_handled() {
     assert_eq!(active, format!("127.0.0.1\tlocalhost\n{BLOCK}"));
     assert_eq!(release(active.as_bytes()), b"127.0.0.1\tlocalhost\n");
     assert_eq!(release(b"127.0.0.1\tlocalhost"), b"127.0.0.1\tlocalhost");
+    let snapshot = parse(original.as_bytes()).view();
+    assert_eq!(snapshot.trailing_newline, Some(false));
+    assert_eq!(parse(active.as_bytes()).render(&snapshot), original.as_bytes());
+}
+
+#[test]
+fn block_missing_an_address_family_is_not_a_managed_view() {
+    for missing in ["::1", "127.0.0.1"] {
+        let partial = BLOCK.replace(&format!("{missing}\tdaily-cloudcode-pa.googleapis.com\n"), "");
+        let text = format!("{MACOS_DEFAULT}{partial}");
+        let doc = parse(text.as_bytes());
+        assert!(doc.has_block());
+        assert_eq!(doc.view().block, None, "{missing}");
+        let repaired = activate(text.as_bytes(), false).unwrap();
+        assert_eq!(String::from_utf8(repaired).unwrap(), format!("{MACOS_DEFAULT}{BLOCK}"));
+    }
+    let two = "# BEGIN agy-local managed block\n127.0.0.1\ta.example.com\n::1\ta.example.com\n127.0.0.1\tb.example.com\n# END agy-local managed block\n";
+    let view = parse(two.as_bytes()).view();
+    assert_eq!(view.block.unwrap().to_strings(), ["a.example.com"]);
 }
 
 #[test]
