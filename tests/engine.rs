@@ -1,21 +1,25 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agy_local::daemon::upstream::UpstreamSetup;
+use agy_local::daemon::upstream::connect::Reason;
 use agy_local::daemon::upstream::crypto_provider;
-use agy_local::daemon::upstream::netconf::{NetSnapshot, StaticNet};
-use agy_local::daemon::upstream::resolve::StaticLookup;
+use agy_local::daemon::upstream::netconf::{NetSnapshot, NetSource, ProxySetting, StaticNet};
+use agy_local::daemon::upstream::resolve::{BoxFuture, DnsLookup, Record, ResolveError, StaticLookup};
 use agy_local::daemon::{BoxError, Daemon, DaemonOptions};
-use agy_local::domain::{CaId, Generation, ManagedHosts, Payload, ProxyUrl, ServingConfig, Tier, UpstreamPolicy};
+use agy_local::domain::{CaId, Generation, Hostname, ManagedHosts, Payload, ProxyUrl, ServingConfig, Tier, UpstreamPolicy};
 use agy_local::ipc::{Access, ClientError, ControlClient, ErrorCode};
 use agy_local::pki::{self, IssuedPki};
 use agy_local::system::Layout;
 use bytes::Bytes;
+use hickory_proto::op::{Message, MessageType};
+use hickory_proto::rr::{RData, RecordType};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::channel::Channel;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -24,6 +28,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
@@ -51,7 +56,11 @@ fn hosts() -> ManagedHosts {
 }
 
 fn issue() -> IssuedPki {
-    pki::issue(CaId::random(), &hosts(), OffsetDateTime::now_utc()).unwrap()
+    issue_for(&hosts())
+}
+
+fn issue_for(managed: &ManagedHosts) -> IssuedPki {
+    pki::issue(CaId::random(), managed, OffsetDateTime::now_utc()).unwrap()
 }
 
 fn server_config(pki: &IssuedPki, alpn: &[&[u8]]) -> Arc<ServerConfig> {
@@ -106,10 +115,21 @@ fn install_tls(layout: &Layout, pki: &IssuedPki) {
 }
 
 fn write_state(layout: &Layout, generation: u64, tier: Tier, upstream: &UpstreamPolicy, pki: &IssuedPki) {
+    write_state_for(layout, generation, tier, hosts(), upstream, pki);
+}
+
+fn write_state_for(
+    layout: &Layout,
+    generation: u64,
+    tier: Tier,
+    managed: ManagedHosts,
+    upstream: &UpstreamPolicy,
+    pki: &IssuedPki,
+) {
     let config = ServingConfig {
         generation: Generation::new(generation),
         payload: Payload::builtin(tier),
-        hosts: hosts(),
+        hosts: managed,
         upstream: upstream.clone(),
         tls: pki.tls.clone(),
         committed_at: OffsetDateTime::now_utc(),
@@ -154,22 +174,40 @@ impl Agy {
 }
 
 struct AgyBuilder {
+    hosts: ManagedHosts,
     policy: Box<dyn FnOnce(SocketAddr) -> UpstreamPolicy>,
     inner: Arc<dyn ServerCertVerifier>,
+    net: Option<Arc<dyn NetSource>>,
     dns: StaticLookup,
+    dns_override: Option<Arc<dyn DnsLookup>>,
+    doh_servers: Vec<IpAddr>,
 }
 
 impl AgyBuilder {
     fn new(inner: Arc<dyn ServerCertVerifier>) -> Self {
         Self {
+            hosts: hosts(),
             policy: Box::new(|_| UpstreamPolicy::Direct),
             inner,
+            net: None,
             dns: StaticLookup::default(),
+            dns_override: None,
+            doh_servers: Vec::new(),
         }
+    }
+
+    fn managed_hosts(mut self, hosts: ManagedHosts) -> Self {
+        self.hosts = hosts;
+        self
     }
 
     fn policy(mut self, policy: impl FnOnce(SocketAddr) -> UpstreamPolicy + 'static) -> Self {
         self.policy = Box::new(policy);
+        self
+    }
+
+    fn net(mut self, net: Arc<dyn NetSource>) -> Self {
+        self.net = Some(net);
         self
     }
 
@@ -180,16 +218,34 @@ impl AgyBuilder {
         self
     }
 
+    fn dns_lookup(mut self, dns: Arc<dyn DnsLookup>) -> Self {
+        self.dns_override = Some(dns);
+        self
+    }
+
+    fn doh_servers(mut self, servers: &[&str]) -> Self {
+        self.doh_servers = servers.iter().map(|s| s.parse().unwrap()).collect();
+        self
+    }
+
     async fn start(self) -> Agy {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::under(dir.path());
         fs::create_dir_all(&layout.state_dir).unwrap();
-        let pki = issue();
+        let pki = issue_for(&self.hosts);
         install_tls(&layout, &pki);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let policy = (self.policy)(listener.local_addr().unwrap());
-        write_state(&layout, 1, Tier::Ultra, &policy, &pki);
+        write_state_for(&layout, 1, Tier::Ultra, self.hosts.clone(), &policy, &pki);
         let control = std::os::unix::net::UnixListener::bind(dir.path().join("ctl.sock")).unwrap();
+        let net = self.net.unwrap_or_else(|| {
+            Arc::new(StaticNet(NetSnapshot {
+                local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+                ipv4: true,
+                ..NetSnapshot::default()
+            }))
+        });
+        let dns = self.dns_override.unwrap_or_else(|| Arc::new(self.dns));
         let daemon = Daemon::start(DaemonOptions {
             layout: layout.clone(),
             https: vec![listener],
@@ -200,13 +256,9 @@ impl AgyBuilder {
             upstream: UpstreamSetup {
                 port: 443,
                 inner_verifier: self.inner,
-                net: Arc::new(StaticNet(NetSnapshot {
-                    local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
-                    ipv4: true,
-                    ..NetSnapshot::default()
-                })),
-                dns: Arc::new(self.dns),
-                doh_servers: Vec::new(),
+                net,
+                dns,
+                doh_servers: self.doh_servers,
             },
             watch_interval: None,
         })
@@ -861,6 +913,588 @@ async fn status_reports_listeners_and_shutdown_stops_accepting() {
         let addr = agy.addr();
         agy.daemon.shutdown(Duration::from_secs(1)).await;
         assert!(TcpStream::connect(addr).await.is_err());
+    })
+    .await;
+}
+
+struct IpCert {
+    ca_der: Vec<u8>,
+    server: Arc<ServerConfig>,
+}
+
+fn ip_cert(ips: &[&str]) -> IpCert {
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf_params = CertificateParams::new(ips.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    IpCert {
+        ca_der: ca.der().to_vec(),
+        server: Arc::new(config),
+    }
+}
+
+fn verifier_with_der(cas: &[&[u8]]) -> Arc<dyn ServerCertVerifier> {
+    let mut store = RootCertStore::empty();
+    for der in cas {
+        store.add(CertificateDer::from(der.to_vec())).unwrap();
+    }
+    WebPkiServerVerifier::builder_with_provider(Arc::new(store), crypto_provider())
+        .build()
+        .unwrap()
+}
+
+fn doh_reply(query_bytes: &[u8], answers: &[IpAddr]) -> Vec<u8> {
+    let query = Message::from_vec(query_bytes).unwrap();
+    let mut reply = Message::new();
+    reply.set_id(query.id());
+    reply.set_message_type(MessageType::Response);
+    reply.set_recursion_desired(true);
+    reply.set_recursion_available(true);
+    if let Some(q) = query.queries().first() {
+        reply.add_query(q.clone());
+        let name = q.name().clone();
+        for ip in answers {
+            match (q.query_type(), ip) {
+                (RecordType::A, IpAddr::V4(v4)) => {
+                    reply.add_answer(hickory_proto::rr::Record::from_rdata(
+                        name.clone(),
+                        300,
+                        RData::A(hickory_proto::rr::rdata::A(*v4)),
+                    ));
+                }
+                (RecordType::AAAA, IpAddr::V6(v6)) => {
+                    reply.add_answer(hickory_proto::rr::Record::from_rdata(
+                        name.clone(),
+                        300,
+                        RData::AAAA(hickory_proto::rr::rdata::AAAA(*v6)),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    reply.to_vec().unwrap()
+}
+
+async fn doh_server(
+    config: Arc<ServerConfig>,
+    answers: Arc<Mutex<Vec<IpAddr>>>,
+    close_header: bool,
+    hits: Arc<AtomicUsize>,
+) -> SocketAddr {
+    serve_tls(config, move |request| {
+        let answers = answers.clone();
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::Relaxed);
+            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+            let ips = answers.lock().unwrap().clone();
+            let body = doh_reply(&bytes, &ips);
+            let mut response = Response::new(full(body));
+            response
+                .headers_mut()
+                .insert("content-type", HeaderValue::from_static("application/dns-message"));
+            if close_header {
+                response
+                    .headers_mut()
+                    .insert("connection", HeaderValue::from_static("close"));
+            }
+            response
+        }
+    })
+    .await
+}
+
+#[derive(Clone)]
+enum ProxyTarget {
+    Forward(SocketAddr),
+    Stall,
+    Refuse,
+}
+
+struct RoutingProxy {
+    addr: SocketAddr,
+    routes: Arc<Mutex<HashMap<String, ProxyTarget>>>,
+    targets: Arc<Mutex<Vec<String>>>,
+}
+
+async fn routing_proxy() -> RoutingProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes: Arc<Mutex<HashMap<String, ProxyTarget>>> = Arc::new(Mutex::new(HashMap::new()));
+    let targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (routes_task, targets_task) = (routes.clone(), targets.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else { continue };
+            let (routes, targets) = (routes_task.clone(), targets_task.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if client.read(&mut byte).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let target = text.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                targets.lock().unwrap().push(target.clone());
+                let action = routes
+                    .lock()
+                    .unwrap()
+                    .get(&target)
+                    .cloned()
+                    .unwrap_or(ProxyTarget::Refuse);
+                match action {
+                    ProxyTarget::Forward(dest) => {
+                        let Ok(mut server) = TcpStream::connect(dest).await else {
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                            return;
+                        };
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                    ProxyTarget::Stall => {
+                        let mut drain = [0u8; 64];
+                        let _ = client.read(&mut drain).await;
+                    }
+                    ProxyTarget::Refuse => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+    RoutingProxy { addr, routes, targets }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doh_parallel_queries_survive_connection_close() {
+    within(async {
+        let google = google().await;
+        let doh_cert = ip_cert(&["192.0.2.1"]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let doh_answers = Arc::new(Mutex::new(vec!["142.250.4.95".parse().unwrap()]));
+        let doh_addr = doh_server(doh_cert.server.clone(), doh_answers, true, hits.clone()).await;
+        let proxy = routing_proxy().await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier_with_der(&[&google.pki.ca_der, &doh_cert.ca_der]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .doh_servers(&["192.0.2.1"])
+            .start()
+            .await;
+        {
+            let mut map = proxy.routes.lock().unwrap();
+            map.insert(format!("{HOST}:443"), ProxyTarget::Forward(agy.addr()));
+            map.insert("192.0.2.1:443".into(), ProxyTarget::Forward(doh_addr));
+            map.insert("142.250.4.95:443".into(), ProxyTarget::Forward(google.addr));
+        }
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route.as_deref(), Some("proxy-ip"), "{summary:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doh_fails_over_on_loopback_empty_and_stalled_first_server() {
+    within(async {
+        let google = google().await;
+        let doh_cert = ip_cert(&["192.0.2.1", "192.0.2.2"]);
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let doh1_answers = Arc::new(Mutex::new(vec!["127.0.0.1".parse().unwrap()]));
+        let doh2_answers = Arc::new(Mutex::new(vec!["142.250.4.95".parse().unwrap()]));
+        let doh1_addr = doh_server(doh_cert.server.clone(), doh1_answers.clone(), false, hits1.clone()).await;
+        let doh2_addr = doh_server(doh_cert.server.clone(), doh2_answers, false, hits2.clone()).await;
+        let proxy = routing_proxy().await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier_with_der(&[&google.pki.ca_der, &doh_cert.ca_der]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .doh_servers(&["192.0.2.1", "192.0.2.2"])
+            .start()
+            .await;
+        {
+            let mut map = proxy.routes.lock().unwrap();
+            map.insert(format!("{HOST}:443"), ProxyTarget::Forward(agy.addr()));
+            map.insert("192.0.2.1:443".into(), ProxyTarget::Forward(doh1_addr));
+            map.insert("192.0.2.2:443".into(), ProxyTarget::Forward(doh2_addr));
+            map.insert("142.250.4.95:443".into(), ProxyTarget::Forward(google.addr));
+        }
+
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route.as_deref(), Some("proxy-ip"), "{summary:?}");
+        assert!(hits1.load(Ordering::Relaxed) >= 1);
+        assert!(hits2.load(Ordering::Relaxed) >= 1);
+
+        doh1_answers.lock().unwrap().clear();
+        hits2.store(0, Ordering::Relaxed);
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route.as_deref(), Some("proxy-ip"), "{summary:?}");
+        assert!(hits2.load(Ordering::Relaxed) >= 1);
+
+        proxy
+            .routes
+            .lock()
+            .unwrap()
+            .insert("192.0.2.1:443".into(), ProxyTarget::Stall);
+        hits2.store(0, Ordering::Relaxed);
+        let started = Instant::now();
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route.as_deref(), Some("proxy-ip"), "{summary:?}");
+        assert!(hits2.load(Ordering::Relaxed) >= 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_ip_happy_eyeballs_bypasses_blackholed_ipv6() {
+    within(async {
+        let google = google().await;
+        let doh_cert = ip_cert(&["192.0.2.1"]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let doh_answers = Arc::new(Mutex::new(vec![
+            "2404:6800:4005::5f".parse().unwrap(),
+            "142.250.4.95".parse().unwrap(),
+        ]));
+        let doh_addr = doh_server(doh_cert.server.clone(), doh_answers, false, hits).await;
+        let proxy = routing_proxy().await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier_with_der(&[&google.pki.ca_der, &doh_cert.ca_der]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .doh_servers(&["192.0.2.1"])
+            .start()
+            .await;
+        {
+            let mut map = proxy.routes.lock().unwrap();
+            map.insert(format!("{HOST}:443"), ProxyTarget::Forward(agy.addr()));
+            map.insert("192.0.2.1:443".into(), ProxyTarget::Forward(doh_addr));
+            map.insert("[2404:6800:4005::5f]:443".into(), ProxyTarget::Stall);
+            map.insert("142.250.4.95:443".into(), ProxyTarget::Forward(google.addr));
+        }
+        let started = Instant::now();
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route.as_deref(), Some("proxy-ip"), "{summary:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let targets = proxy.targets.lock().unwrap().clone();
+        assert!(targets.contains(&"[2404:6800:4005::5f]:443".to_owned()), "{targets:?}");
+        assert!(targets.contains(&"142.250.4.95:443".to_owned()), "{targets:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reprobe_clears_stale_dns_cache() {
+    within(async {
+        let google = google().await;
+        let doh_cert = ip_cert(&["192.0.2.1"]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let doh_answers = Arc::new(Mutex::new(vec!["198.51.100.1".parse().unwrap()]));
+        let doh_addr = doh_server(doh_cert.server.clone(), doh_answers.clone(), false, hits.clone()).await;
+        let proxy = routing_proxy().await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier_with_der(&[&google.pki.ca_der, &doh_cert.ca_der]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .doh_servers(&["192.0.2.1"])
+            .start()
+            .await;
+        {
+            let mut map = proxy.routes.lock().unwrap();
+            map.insert(format!("{HOST}:443"), ProxyTarget::Forward(agy.addr()));
+            map.insert("192.0.2.1:443".into(), ProxyTarget::Forward(doh_addr));
+            map.insert("198.51.100.1:443".into(), ProxyTarget::Forward(google.addr));
+            map.insert("142.250.4.95:443".into(), ProxyTarget::Forward(google.addr));
+        }
+        let first = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(first.route.as_deref(), Some("proxy-ip"));
+
+        proxy
+            .routes
+            .lock()
+            .unwrap()
+            .insert("198.51.100.1:443".into(), ProxyTarget::Refuse);
+        *doh_answers.lock().unwrap() = vec!["142.250.4.95".parse().unwrap()];
+        let hits_before = hits.load(Ordering::Relaxed);
+
+        let second = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(second.route.as_deref(), Some("proxy-ip"), "{second:?}");
+        assert!(hits.load(Ordering::Relaxed) > hits_before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn record_failure_loop_invalidates_active_route_during_cooldown() {
+    within(async {
+        let google = google().await;
+        let proxy = connect_proxy(google.addr).await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier(&[&google.pki]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .start()
+            .await;
+        let upstream = agy.daemon.shared().upstream.clone();
+        assert_eq!(upstream.reprobe().await.route.as_deref(), Some("proxy-domain"));
+        assert!(upstream.current().is_some());
+
+        upstream.record_failure(HOST, Reason::Loop);
+        for _ in 0..40 {
+            if upstream.current().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(upstream.current().is_some(), "background reprobe restored route");
+
+        upstream.record_failure(HOST, Reason::Loop);
+        assert!(upstream.current().is_none(), "loop must clear active route immediately even during cooldown");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv4_mapped_ipv6_proxy_blocked_as_loop() {
+    within(async {
+        let agy = AgyBuilder::new(offline_verifier())
+            .policy(|addr| UpstreamPolicy::Proxy {
+                url: ProxyUrl::parse(&format!("http://[::ffff:127.0.0.1]:{}", addr.port())).unwrap(),
+            })
+            .start()
+            .await;
+        let summary = agy.daemon.shared().upstream.reprobe().await;
+        assert_eq!(summary.route, None);
+        assert_eq!(attempt_results(&agy), [pair("proxy-domain", "loop"), pair("proxy-ip", "dns")]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trailing_dot_host_canonicalizes_for_passthrough_and_rejects_multiple_dots() {
+    within(async {
+        let google = google().await;
+        let proxy = connect_proxy(google.addr).await;
+        let proxy_addr = proxy.addr;
+        let agy = AgyBuilder::new(verifier(&[&google.pki]))
+            .policy(move |_| proxy_policy(proxy_addr))
+            .start()
+            .await;
+        let h1 = agy.client(false);
+        let single_dot = h1
+            .send(h1.request(Method::GET, &format!("{HOST}."), "/echo", &[], ""))
+            .await;
+        assert_eq!(single_dot.status(), StatusCode::OK);
+        let echo = body_json(single_dot).await;
+        assert_eq!(echo["uri"], format!("https://{HOST}/echo"));
+
+        let double_dot = h1
+            .send(h1.request(Method::GET, &format!("{HOST}.."), "/echo", &[], ""))
+            .await;
+        assert_eq!(double_dot.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        let triple_dot = h1
+            .send(h1.request(Method::GET, &format!("{HOST}..."), "/echo", &[], ""))
+            .await;
+        assert_eq!(triple_dot.status(), StatusCode::MISDIRECTED_REQUEST);
+    })
+    .await;
+}
+
+struct SplitDnsNet {
+    https_proxy: Option<ProxySetting>,
+    exceptions: Vec<String>,
+    per_host_dns: HashMap<String, Vec<IpAddr>>,
+}
+
+impl NetSource for SplitDnsNet {
+    fn snapshot(&self, host: &str) -> NetSnapshot {
+        NetSnapshot {
+            dns_servers: self.per_host_dns.get(host).cloned().unwrap_or_default(),
+            https_proxy: self.https_proxy.clone(),
+            exceptions: self.exceptions.clone(),
+            ipv4: true,
+            local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+            ..NetSnapshot::default()
+        }
+    }
+}
+
+type DnsQueries = Arc<Mutex<Vec<(String, Vec<IpAddr>)>>>;
+
+struct RecordingDns {
+    seen: DnsQueries,
+    answers: HashMap<(String, IpAddr), Vec<IpAddr>>,
+}
+
+impl DnsLookup for RecordingDns {
+    fn lookup<'a>(&'a self, host: &'a str, servers: &'a [IpAddr]) -> BoxFuture<'a, Result<Vec<Record>, ResolveError>> {
+        self.seen.lock().unwrap().push((host.to_owned(), servers.to_vec()));
+        let result = servers
+            .iter()
+            .find_map(|server| self.answers.get(&(host.to_owned(), *server)))
+            .map(|ips| {
+                ips.iter()
+                    .map(|ip| Record {
+                        ip: *ip,
+                        ttl: Duration::from_secs(60),
+                    })
+                    .collect()
+            })
+            .ok_or_else(|| ResolveError::Lookup(format!("{host} not found")));
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_host_evaluates_exceptions_and_split_dns_per_target_host() {
+    within(async {
+        let managed = ManagedHosts::new(vec![
+            Hostname::parse("first.example.com").unwrap(),
+            Hostname::parse(HOST).unwrap(),
+        ])
+        .unwrap();
+        let google_pki = issue_for(&managed);
+        let release = Arc::new(Notify::new());
+        let notify = release.clone();
+        let google_addr = serve_tls(server_config(&google_pki, &[b"h2", b"http/1.1"]), move |request| {
+            google_service(request, notify.clone())
+        })
+        .await;
+        let proxy = connect_proxy(google_addr).await;
+
+        let dns_seen: DnsQueries = Arc::new(Mutex::new(Vec::new()));
+        let dns_server_a: IpAddr = "10.1.0.1".parse().unwrap();
+        let dns_server_b: IpAddr = "10.2.0.1".parse().unwrap();
+        let mut per_host_dns = HashMap::new();
+        per_host_dns.insert("first.example.com".to_owned(), vec![dns_server_a]);
+        per_host_dns.insert(HOST.to_owned(), vec![dns_server_b]);
+
+        let net = Arc::new(SplitDnsNet {
+            https_proxy: Some(ProxySetting {
+                host: proxy.addr.ip().to_string(),
+                port: proxy.addr.port(),
+            }),
+            exceptions: vec!["*.example.com".into()],
+            per_host_dns,
+        });
+        let dns = Arc::new(RecordingDns {
+            seen: dns_seen.clone(),
+            answers: HashMap::new(),
+        });
+
+        let agy = AgyBuilder::new(verifier(&[&google_pki]))
+            .managed_hosts(managed)
+            .policy(|_| UpstreamPolicy::Auto { caller_proxy: None })
+            .net(net)
+            .dns_lookup(dns)
+            .start()
+            .await;
+
+        let h1 = agy.client(false);
+        let secondary = h1
+            .send(h1.request(Method::GET, HOST, "/echo", &[], ""))
+            .await;
+        assert_eq!(secondary.status(), StatusCode::OK);
+        assert_eq!(marker(secondary.headers()), "passthrough; route=proxy-domain");
+
+        let primary = h1
+            .send(h1.request(Method::GET, "first.example.com", "/echo", &[], ""))
+            .await;
+        assert_eq!(primary.status(), StatusCode::BAD_GATEWAY);
+
+        let seen = dns_seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|(host, servers)| host == "first.example.com" && servers == &vec![dns_server_a]),
+            "primary host should query its own split-DNS server: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|(host, _)| host == HOST),
+            "secondary host should route via proxy without falling back to DNS: {seen:?}"
+        );
+
+        let direct_dns_seen: DnsQueries = Arc::new(Mutex::new(Vec::new()));
+        let mut per_host_dns = HashMap::new();
+        per_host_dns.insert("first.example.com".to_owned(), vec![dns_server_a]);
+        per_host_dns.insert(HOST.to_owned(), vec![dns_server_b]);
+        let direct_agy = AgyBuilder::new(offline_verifier())
+            .managed_hosts(
+                ManagedHosts::new(vec![
+                    Hostname::parse("first.example.com").unwrap(),
+                    Hostname::parse(HOST).unwrap(),
+                ])
+                .unwrap(),
+            )
+            .policy(|_| UpstreamPolicy::Direct)
+            .net(Arc::new(SplitDnsNet {
+                https_proxy: None,
+                exceptions: Vec::new(),
+                per_host_dns,
+            }))
+            .dns_lookup(Arc::new(RecordingDns {
+                seen: direct_dns_seen.clone(),
+                answers: HashMap::new(),
+            }))
+            .start()
+            .await;
+        let _ = direct_agy.daemon.shared().upstream.reprobe().await;
+        let direct_seen = direct_dns_seen.lock().unwrap().clone();
+        assert!(
+            direct_seen
+                .iter()
+                .any(|(host, servers)| host == "first.example.com" && servers == &vec![dns_server_a]),
+            "primary host split-DNS missing: {direct_seen:?}"
+        );
+        assert!(
+            direct_seen
+                .iter()
+                .any(|(host, servers)| host == HOST && servers == &vec![dns_server_b]),
+            "secondary host split-DNS missing: {direct_seen:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pac_flag_propagates_to_upstream_summary_over_ipc() {
+    within(async {
+        let agy = AgyBuilder::new(offline_verifier())
+            .net(Arc::new(StaticNet(NetSnapshot {
+                pac: true,
+                local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+                ipv4: true,
+                ..NetSnapshot::default()
+            })))
+            .start()
+            .await;
+        let control = agy.control();
+        let reprobed = tokio::task::spawn_blocking(move || control.reprobe().unwrap())
+            .await
+            .unwrap();
+        assert!(reprobed.pac_ignored);
+        let control = agy.control();
+        let status = tokio::task::spawn_blocking(move || control.status().unwrap())
+            .await
+            .unwrap();
+        assert!(status.upstream.pac_ignored);
+        let json = serde_json::to_value(&status.upstream).unwrap();
+        assert_eq!(json["pac_ignored"], true);
     })
     .await;
 }

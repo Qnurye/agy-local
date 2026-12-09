@@ -37,11 +37,18 @@ impl NetSnapshot {
     }
 
     pub fn excluded(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
+        let host = host.trim();
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         self.exceptions.iter().any(|pattern| {
             let pattern = pattern.trim().to_ascii_lowercase();
-            if let Some(suffix) = pattern.strip_prefix("*.") {
+            if pattern.is_empty() {
+                false
+            } else if pattern == "*" {
+                true
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
                 host.ends_with(&format!(".{suffix}"))
+            } else if let Some(suffix) = pattern.strip_prefix('*') {
+                host.ends_with(suffix)
             } else if let Some(suffix) = pattern.strip_prefix('.') {
                 host.ends_with(&format!(".{suffix}"))
             } else {
@@ -59,6 +66,17 @@ pub struct Resolver {
     pub order: u32,
     pub mdns: bool,
     pub reachable: bool,
+}
+
+fn parse_nameserver(value: &str) -> Option<IpAddr> {
+    if value.contains('%') {
+        return None;
+    }
+    let ip: IpAddr = value.parse().ok()?;
+    match ip {
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => None,
+        _ => Some(ip),
+    }
 }
 
 pub fn parse_scutil_dns(text: &str) -> Vec<Resolver> {
@@ -86,7 +104,7 @@ pub fn parse_scutil_dns(text: &str) -> Vec<Resolver> {
         if key == "domain" {
             current.domain = Some(value.trim_end_matches('.').to_ascii_lowercase());
         } else if key.starts_with("nameserver[") {
-            if let Ok(ip) = value.split('%').next().unwrap_or_default().parse() {
+            if let Some(ip) = parse_nameserver(value) {
                 current.nameservers.push(ip);
             }
         } else if key == "order" {
@@ -108,7 +126,7 @@ pub fn choose_servers(resolvers: &[Resolver], host: &str) -> Vec<IpAddr> {
         .iter()
         .filter(usable)
         .filter(|r| r.domain.as_deref().is_some_and(matches_domain))
-        .max_by_key(|r| r.domain.as_ref().map(String::len))
+        .max_by_key(|r| (r.domain.as_ref().map(String::len), !r.scoped, std::cmp::Reverse(r.order)))
     {
         return split.nameservers.clone();
     }
@@ -219,7 +237,7 @@ impl NetSource for SystemNet {
             .unwrap_or_default();
         let mut dns_servers = choose_servers(&parse_scutil_dns(&scutil), host);
         if dns_servers.is_empty() {
-            dns_servers = global_dns.iter().filter_map(|s| s.parse().ok()).collect();
+            dns_servers = global_dns.iter().filter_map(|s| parse_nameserver(s)).collect();
         }
         NetSnapshot {
             dns_servers,
@@ -253,7 +271,7 @@ mod tests {
         assert!(resolvers[3].scoped);
         assert_eq!(
             choose_servers(&resolvers, "daily-cloudcode-pa.googleapis.com"),
-            vec!["10.8.0.1".parse::<IpAddr>().unwrap(), "fe80::1".parse().unwrap()]
+            vec!["10.8.0.1".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(
             choose_servers(&resolvers, "example.com"),
@@ -263,18 +281,51 @@ mod tests {
     }
 
     #[test]
+    fn scutil_skips_link_local_and_zone_scoped_ipv6_nameservers() {
+        let sample = "DNS configuration\n\nresolver #1\n  domain   : googleapis.com\n  nameserver[0] : fe80::1%en0\n  nameserver[1] : fe80::2\n  reach    : 0x00000002 (Reachable)\n  order    : 100\n\nresolver #2\n  nameserver[0] : 2001:4860:4860::8888\n  nameserver[1] : fe80::1%utun4\n  nameserver[2] : 1.1.1.1\n  reach    : 0x00020002 (Reachable)\n  order    : 200\n";
+        let resolvers = parse_scutil_dns(sample);
+        assert!(resolvers[0].nameservers.is_empty());
+        assert_eq!(
+            choose_servers(&resolvers, "daily-cloudcode-pa.googleapis.com"),
+            vec![
+                "2001:4860:4860::8888".parse::<IpAddr>().unwrap(),
+                "1.1.1.1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
     fn exceptions_match_suffix_patterns() {
         let snapshot = NetSnapshot {
             exceptions: vec!["*.local".into(), "169.254/16".into(), "*.googleapis.com".into()],
             ..NetSnapshot::default()
         };
         assert!(snapshot.excluded("daily-cloudcode-pa.googleapis.com"));
+        assert!(!snapshot.excluded("notgoogleapis.com"));
         assert!(!snapshot.excluded("googleapis.org"));
         let exact = NetSnapshot {
             exceptions: vec!["daily-cloudcode-pa.googleapis.com".into()],
             ..NetSnapshot::default()
         };
         assert!(exact.excluded("DAILY-CLOUDCODE-PA.googleapis.com"));
+        let all = NetSnapshot {
+            exceptions: vec!["*".into()],
+            ..NetSnapshot::default()
+        };
+        assert!(all.excluded("daily-cloudcode-pa.googleapis.com"));
+        assert!(all.excluded("example.org"));
+        let glob_suffix = NetSnapshot {
+            exceptions: vec!["*GOOGLEAPIS.COM".into()],
+            ..NetSnapshot::default()
+        };
+        assert!(glob_suffix.excluded("daily-cloudcode-pa.googleapis.com"));
+        assert!(glob_suffix.excluded("googleapis.com"));
+        assert!(!glob_suffix.excluded("googleapis.org"));
+        let empty = NetSnapshot {
+            exceptions: vec!["".into(), "   ".into()],
+            ..NetSnapshot::default()
+        };
+        assert!(!empty.excluded("daily-cloudcode-pa.googleapis.com"));
     }
 
     #[test]

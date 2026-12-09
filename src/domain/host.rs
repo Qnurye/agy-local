@@ -69,7 +69,8 @@ impl Hostname {
     }
 
     pub fn matches(&self, candidate: &str) -> bool {
-        self.0.eq_ignore_ascii_case(candidate.trim_end_matches('.'))
+        self.0
+            .eq_ignore_ascii_case(candidate.strip_suffix('.').unwrap_or(candidate))
     }
 }
 
@@ -142,8 +143,12 @@ impl ManagedHosts {
         self.0.is_empty()
     }
 
+    pub fn resolve(&self, candidate: &str) -> Option<&Hostname> {
+        self.0.iter().find(|host| host.matches(candidate))
+    }
+
     pub fn contains(&self, candidate: &str) -> bool {
-        self.0.iter().any(|host| host.matches(candidate))
+        self.resolve(candidate).is_some()
     }
 
     pub fn same_set(&self, other: &ManagedHosts) -> bool {
@@ -224,6 +229,10 @@ mod tests {
         assert_eq!(hosts.primary(), &a);
         assert!(hosts.contains("A.EXAMPLE.COM"));
         assert!(hosts.contains("a.example.com."));
+        assert!(!hosts.contains("a.example.com.."));
+        assert!(!hosts.contains("a.example.com..."));
+        assert_eq!(hosts.resolve("A.EXAMPLE.COM."), Some(&b));
+        assert_eq!(hosts.resolve("a.example.com.."), None);
         assert!(!hosts.contains("c.example.com"));
         assert!(hosts.same_set(&ManagedHosts::new(vec![b, a]).unwrap()));
         assert_eq!(ManagedHosts::new(vec![]), Err(EmptyHosts));

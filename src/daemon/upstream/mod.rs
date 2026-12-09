@@ -4,6 +4,7 @@ pub mod probe;
 pub mod resolve;
 pub mod verify;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,7 @@ use self::probe::probe_route;
 use self::resolve::{Cache, DOH_SERVERS, DnsLookup, HickoryLookup, is_fake_ip};
 use self::verify::{LoopGuardVerifier, OwnLeaf, platform_verifier};
 use super::ProxyBody;
-use crate::domain::{Digest, UpstreamPolicy};
+use crate::domain::{Digest, ManagedHosts, UpstreamPolicy};
 use crate::ipc::UpstreamSummary;
 
 pub const FAILURE_THRESHOLD: u32 = 3;
@@ -65,7 +66,37 @@ pub struct Selected {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Goal {
     policy: UpstreamPolicy,
-    host: String,
+    hosts: ManagedHosts,
+}
+
+struct HostState {
+    selected: ArcSwapOption<Selected>,
+    summary: Mutex<UpstreamSummary>,
+    failures: AtomicU32,
+    last_probe: Mutex<Option<Instant>>,
+    last_failure_probe: Mutex<Option<Instant>>,
+    probe_lock: tokio::sync::Mutex<()>,
+}
+
+impl HostState {
+    fn new() -> Self {
+        Self {
+            selected: ArcSwapOption::empty(),
+            summary: Mutex::new(UpstreamSummary {
+                network: "unknown".to_owned(),
+                ..UpstreamSummary::default()
+            }),
+            failures: AtomicU32::new(0),
+            last_probe: Mutex::new(None),
+            last_failure_probe: Mutex::new(None),
+            probe_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.selected.store(None);
+        *self.last_probe.lock().expect("probe time lock") = None;
+    }
 }
 
 fn client_config(
@@ -96,12 +127,7 @@ pub struct Upstream {
     net_source: Arc<dyn NetSource>,
     instance: String,
     goal: ArcSwap<Goal>,
-    selected: ArcSwapOption<Selected>,
-    summary: Mutex<UpstreamSummary>,
-    failures: AtomicU32,
-    last_probe: Mutex<Option<Instant>>,
-    last_failure_probe: Mutex<Option<Instant>>,
-    probe_lock: tokio::sync::Mutex<()>,
+    hosts: Mutex<HashMap<String, Arc<HostState>>>,
     fingerprint: Mutex<Option<Digest>>,
 }
 
@@ -112,7 +138,7 @@ impl Upstream {
         instance: String,
         own_leaf: Arc<OwnLeaf>,
         policy: UpstreamPolicy,
-        host: String,
+        hosts: ManagedHosts,
     ) -> Result<Arc<Self>, rustls::Error> {
         let verifier: Arc<dyn ServerCertVerifier> = Arc::new(LoopGuardVerifier::new(own_leaf, setup.inner_verifier));
         let dialer = Dialer {
@@ -128,68 +154,121 @@ impl Upstream {
             dialer: Arc::new(dialer),
             net_source: setup.net,
             instance,
-            goal: ArcSwap::from_pointee(Goal { policy, host }),
-            selected: ArcSwapOption::empty(),
-            summary: Mutex::new(UpstreamSummary {
-                network: "unknown".to_owned(),
-                ..UpstreamSummary::default()
-            }),
-            failures: AtomicU32::new(0),
-            last_probe: Mutex::new(None),
-            last_failure_probe: Mutex::new(None),
-            probe_lock: tokio::sync::Mutex::new(()),
+            goal: ArcSwap::from_pointee(Goal { policy, hosts }),
+            hosts: Mutex::new(HashMap::new()),
             fingerprint: Mutex::new(None),
         }))
     }
 
-    pub fn set_goal(&self, policy: &UpstreamPolicy, host: &str) -> bool {
+    fn host_state(&self, host: &str) -> Arc<HostState> {
+        self.hosts
+            .lock()
+            .expect("host states lock")
+            .entry(host.to_owned())
+            .or_insert_with(|| Arc::new(HostState::new()))
+            .clone()
+    }
+
+    pub fn set_goal(&self, policy: &UpstreamPolicy, hosts: &ManagedHosts) -> bool {
         let goal = Goal {
             policy: policy.clone(),
-            host: host.to_owned(),
+            hosts: hosts.clone(),
         };
         if **self.goal.load() == goal {
             return false;
         }
         self.goal.store(Arc::new(goal));
-        self.invalidate();
+        self.hosts.lock().expect("host states lock").clear();
         self.dialer.cache.clear();
         true
     }
 
+    pub fn summary_for(&self, host: &str) -> UpstreamSummary {
+        let state = self.host_state(host);
+        state.summary.lock().expect("summary lock").clone()
+    }
+
     pub fn summary(&self) -> UpstreamSummary {
-        self.summary.lock().expect("summary lock").clone()
+        let goal = self.goal.load_full();
+        let primary = self.summary_for(goal.hosts.primary().as_str());
+        if primary.probed_at.is_some() {
+            return primary;
+        }
+        for host in goal.hosts.iter().skip(1) {
+            let candidate = self.summary_for(host.as_str());
+            if candidate.probed_at.is_some() {
+                return candidate;
+            }
+        }
+        primary
+    }
+
+    pub fn current_for(&self, host: &str) -> Option<Arc<Selected>> {
+        self.host_state(host).selected.load_full()
     }
 
     pub fn current(&self) -> Option<Arc<Selected>> {
-        self.selected.load_full()
+        self.current_for(self.goal.load().hosts.primary().as_str())
+    }
+
+    pub fn invalidate_host(&self, host: &str) {
+        self.host_state(host).invalidate();
     }
 
     pub fn invalidate(&self) {
-        self.selected.store(None);
-        *self.last_probe.lock().expect("probe time lock") = None;
+        let states: Vec<Arc<HostState>> = self
+            .hosts
+            .lock()
+            .expect("host states lock")
+            .values()
+            .cloned()
+            .collect();
+        for state in states {
+            state.invalidate();
+        }
     }
 
-    pub async fn snapshot(&self) -> NetSnapshot {
+    pub async fn snapshot_for(&self, host: &str) -> NetSnapshot {
         let source = self.net_source.clone();
-        let host = self.goal.load().host.clone();
+        let host = host.to_owned();
         tokio::task::spawn_blocking(move || source.snapshot(&host))
             .await
             .unwrap_or_default()
     }
 
-    pub async fn reprobe(&self) -> UpstreamSummary {
-        let _guard = self.probe_lock.lock().await;
-        self.probe_locked().await
+    pub async fn snapshot(&self) -> NetSnapshot {
+        let primary = self.goal.load().hosts.primary().as_str().to_owned();
+        self.snapshot_for(&primary).await
     }
 
-    async fn probe_locked(&self) -> UpstreamSummary {
+    pub async fn reprobe_host(&self, host: &str) -> UpstreamSummary {
+        let state = self.host_state(host);
+        let _guard = state.probe_lock.lock().await;
+        self.dialer.cache.clear_host(host);
+        self.probe_host_locked(host, &state).await
+    }
+
+    pub async fn reprobe(&self) -> UpstreamSummary {
+        self.dialer.cache.clear();
         let goal = self.goal.load_full();
-        let net = Arc::new(self.snapshot().await);
+        {
+            let mut map = self.hosts.lock().expect("host states lock");
+            map.retain(|host, _| goal.hosts.contains(host));
+        }
+        for host in goal.hosts.iter() {
+            self.reprobe_host(host.as_str()).await;
+        }
+        self.summary()
+    }
+
+    async fn probe_host_locked(&self, host: &str, state: &HostState) -> UpstreamSummary {
+        let goal = self.goal.load_full();
+        let net = Arc::new(self.snapshot_for(host).await);
         let mut attempts = Vec::new();
         let mut chosen = None;
-        for route in candidates(&goal.policy, &net, &goal.host) {
-            let (attempt, outcome) = probe_route(&self.dialer, &route, &net, &goal.host, &self.instance).await;
-            tracing::info!(route = %route.describe(), result = %attempt.result, ms = attempt.ms, "route probe");
+        for route in candidates(&goal.policy, &net, host) {
+            let (attempt, outcome) = probe_route(&self.dialer, &route, &net, host, &self.instance).await;
+            tracing::info!(host, route = %route.describe(), result = %attempt.result, ms = attempt.ms, "route probe");
             attempts.push(attempt);
             if let Ok(success) = outcome {
                 chosen = Some((route, success));
@@ -203,6 +282,7 @@ impl Upstream {
             route: chosen.as_ref().map(|(r, _)| r.kind.as_str().to_owned()),
             peer: chosen.as_ref().map(|(_, s)| s.peer.to_string()),
             alpn: chosen.as_ref().map(|(_, s)| s.alpn.to_owned()),
+            pac_ignored: net.pac,
             probed_at: Some(OffsetDateTime::now_utc()),
             attempts,
         };
@@ -214,62 +294,77 @@ impl Upstream {
                 .build(connector);
             Arc::new(Selected { route, client })
         });
-        self.selected.store(selected);
-        *self.summary.lock().expect("summary lock") = summary.clone();
-        *self.last_probe.lock().expect("probe time lock") = Some(Instant::now());
-        self.failures.store(0, Ordering::Relaxed);
+        state.selected.store(selected);
+        *state.summary.lock().expect("summary lock") = summary.clone();
+        *state.last_probe.lock().expect("probe time lock") = Some(Instant::now());
+        state.failures.store(0, Ordering::Relaxed);
         summary
     }
 
-    pub async fn route(&self) -> Result<Arc<Selected>, UpstreamError> {
-        if let Some(selected) = self.current() {
+    pub async fn route(&self, host: &str) -> Result<Arc<Selected>, UpstreamError> {
+        let state = self.host_state(host);
+        if let Some(selected) = state.selected.load_full() {
             return Ok(selected);
         }
         let requested = Instant::now();
-        let _guard = self.probe_lock.lock().await;
-        if let Some(selected) = self.current() {
+        let _guard = state.probe_lock.lock().await;
+        if let Some(selected) = state.selected.load_full() {
             return Ok(selected);
         }
-        let recent = self
+        let recent = state
             .last_probe
             .lock()
             .expect("probe time lock")
             .is_some_and(|at| at >= requested || at.elapsed() < NEGATIVE_ROUTE_TTL);
         if !recent {
-            self.probe_locked().await;
+            self.dialer.cache.clear_host(host);
+            self.probe_host_locked(host, &state).await;
         }
-        self.current()
+        state
+            .selected
+            .load_full()
             .ok_or_else(|| UpstreamError::new(Reason::NoRoute, "no upstream route is reachable"))
     }
 
-    pub fn record_success(&self) {
-        self.failures.store(0, Ordering::Relaxed);
+    pub fn record_success(&self, host: &str) {
+        self.host_state(host).failures.store(0, Ordering::Relaxed);
     }
 
-    pub fn record_failure(self: &Arc<Self>, reason: Reason) {
-        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if reason != Reason::Loop && failures < FAILURE_THRESHOLD {
+    pub fn record_failure(self: &Arc<Self>, host: &str, reason: Reason) {
+        let state = self.host_state(host);
+        let failures = state.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if reason == Reason::Loop {
+            state.invalidate();
+            self.dialer.cache.clear_host(host);
+        } else if failures < FAILURE_THRESHOLD {
             return;
         }
         {
-            let mut last = self.last_failure_probe.lock().expect("failure probe lock");
+            let mut last = state.last_failure_probe.lock().expect("failure probe lock");
             if last.is_some_and(|at| at.elapsed() < FAILURE_PROBE_INTERVAL) {
                 return;
             }
             *last = Some(Instant::now());
         }
-        if reason == Reason::Loop {
-            self.invalidate();
-        }
         let this = self.clone();
+        let host = host.to_owned();
         tokio::spawn(async move {
-            this.reprobe().await;
+            this.reprobe_host(&host).await;
         });
+    }
+
+    async fn combined_fingerprint(&self) -> Digest {
+        let hosts = self.goal.load_full().hosts.to_strings();
+        let mut hashes = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            hashes.push(self.snapshot_for(&host).await.fingerprint().to_hex());
+        }
+        Digest::of(&serde_json::to_vec(&hashes).expect("fingerprints serialize"))
     }
 
     pub async fn watch(self: Arc<Self>, interval: Duration) {
         loop {
-            let fingerprint = self.snapshot().await.fingerprint();
+            let fingerprint = self.combined_fingerprint().await;
             let previous = self.fingerprint.lock().expect("fingerprint lock").replace(fingerprint);
             if previous != Some(fingerprint) {
                 if previous.is_some() {

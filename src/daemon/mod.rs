@@ -123,7 +123,7 @@ impl Shared {
         self.own_leaf.set(live.leaf_sha256);
         let changed = self
             .upstream
-            .set_goal(&live.config.upstream, live.config.hosts.primary().as_str());
+            .set_goal(&live.config.upstream, &live.config.hosts);
         tracing::info!(generation = live.config.generation.get(), tier = live.config.payload.label(), "configuration loaded");
         self.live.store(Arc::new(live));
         if changed {
@@ -241,7 +241,7 @@ impl Daemon {
             instance.clone(),
             own_leaf.clone(),
             live.config.upstream.clone(),
-            live.config.hosts.primary().as_str().to_owned(),
+            live.config.hosts.clone(),
         )?;
         let shared = Arc::new(Shared {
             layout: options.layout,

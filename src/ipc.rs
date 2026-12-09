@@ -104,6 +104,8 @@ pub struct UpstreamSummary {
     pub peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpn: Option<String>,
+    #[serde(default)]
+    pub pac_ignored: bool,
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
     pub probed_at: Option<OffsetDateTime>,
     #[serde(default)]

@@ -54,10 +54,7 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
 }
 
 fn mapped(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
-    }
+    ip.to_canonical()
 }
 
 pub fn is_self_address(ip: IpAddr, local: &[IpAddr]) -> bool {
@@ -205,6 +202,14 @@ impl Cache {
     pub fn clear(&self) {
         self.entries.lock().expect("dns cache lock").clear();
     }
+
+    pub fn clear_host(&self, host: &str) {
+        let suffix = format!("/{host}");
+        self.entries
+            .lock()
+            .expect("dns cache lock")
+            .retain(|key, _| !key.ends_with(&suffix));
+    }
 }
 
 #[cfg(test)]
@@ -307,9 +312,15 @@ mod tests {
             ttl: FAKE_IP_TTL,
         }];
         cache.put("direct/h", &answers, now);
+        cache.put("direct/other", &answers, now);
+        cache.put("doh/127.0.0.1:7890/h", &answers, now);
         assert!(cache.get("direct/h", now + Duration::from_secs(4)).is_some());
         assert!(cache.get("direct/h", now + Duration::from_secs(6)).is_none());
-        cache.clear();
+        cache.clear_host("h");
         assert!(cache.get("direct/h", now).is_none());
+        assert!(cache.get("doh/127.0.0.1:7890/h", now).is_none());
+        assert!(cache.get("direct/other", now).is_some());
+        cache.clear();
+        assert!(cache.get("direct/other", now).is_none());
     }
 }

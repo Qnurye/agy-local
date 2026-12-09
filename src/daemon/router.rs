@@ -39,7 +39,7 @@ pub fn has_via_loop(headers: &HeaderMap, instance: &str) -> bool {
 }
 
 pub fn classify<B>(request: &Request<B>, hosts: &ManagedHosts, instance: &str) -> Action {
-    let Some(host) = authority(request).filter(|h| hosts.contains(h)) else {
+    let Some(canonical) = authority(request).and_then(|h| hosts.resolve(&h)) else {
         return Action::Misdirected;
     };
     if has_via_loop(request.headers(), instance) {
@@ -51,7 +51,7 @@ pub fn classify<B>(request: &Request<B>, hosts: &ManagedHosts, instance: &str) -
     if mock::is_mock(request.method(), request.uri().path()) {
         return Action::Mock;
     }
-    Action::Passthrough(host)
+    Action::Passthrough(canonical.as_str().to_owned())
 }
 
 pub fn loop_response(instance: &str) -> Response<ProxyBody> {
@@ -138,6 +138,22 @@ mod tests {
             (
                 request(Method::POST, "/v1internal:streamGenerateContent?alt=sse", &host),
                 Action::Passthrough("daily-cloudcode-pa.googleapis.com".into()),
+            ),
+            (
+                request(Method::GET, "/x", &[("host", "DAILY-CLOUDCODE-PA.googleapis.com.")]),
+                Action::Passthrough("daily-cloudcode-pa.googleapis.com".into()),
+            ),
+            (
+                request(Method::GET, "/x", &[("host", "daily-cloudcode-pa.googleapis.com.:443")]),
+                Action::Passthrough("daily-cloudcode-pa.googleapis.com".into()),
+            ),
+            (
+                request(Method::GET, "/x", &[("host", "daily-cloudcode-pa.googleapis.com..")]),
+                Action::Misdirected,
+            ),
+            (
+                request(Method::GET, "/x", &[("host", "daily-cloudcode-pa.googleapis.com...")]),
+                Action::Misdirected,
             ),
         ];
         for (request, expected) in cases {

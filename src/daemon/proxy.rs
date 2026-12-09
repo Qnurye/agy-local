@@ -123,18 +123,18 @@ pub fn bad_gateway(reason: Reason) -> Response<ProxyBody> {
     response
 }
 
-fn failure(shared: &Arc<Shared>, reason: Reason) -> Response<ProxyBody> {
+fn failure(shared: &Arc<Shared>, host: &str, reason: Reason) -> Response<ProxyBody> {
     shared.counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
     if reason == Reason::Loop {
         shared.counters.loops.fetch_add(1, Ordering::Relaxed);
     }
-    shared.upstream.record_failure(reason);
-    tracing::warn!(reason = reason.as_str(), "passthrough failed");
+    shared.upstream.record_failure(host, reason);
+    tracing::warn!(host, reason = reason.as_str(), "passthrough failed");
     bad_gateway(reason)
 }
 
 pub async fn forward(shared: &Arc<Shared>, request: Request<Incoming>, host: &str) -> Response<ProxyBody> {
-    let selected = match shared.upstream.route().await {
+    let selected = match shared.upstream.route(host).await {
         Ok(selected) => selected,
         Err(error) => {
             shared.counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
@@ -155,9 +155,9 @@ pub async fn forward(shared: &Arc<Shared>, request: Request<Incoming>, host: &st
     parts.version = Version::HTTP_11;
     let outbound = Request::from_parts(parts, IdleTimeout::new(body, IDLE_TIMEOUT).boxed_unsync());
     match selected.client.request(outbound).await {
-        Ok(response) if is_loop_response(response.status(), response.headers()) => failure(shared, Reason::Loop),
+        Ok(response) if is_loop_response(response.status(), response.headers()) => failure(shared, host, Reason::Loop),
         Ok(response) => {
-            shared.upstream.record_success();
+            shared.upstream.record_success(host);
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);
             parts.version = Version::HTTP_11;
@@ -168,7 +168,7 @@ pub async fn forward(shared: &Arc<Shared>, request: Request<Incoming>, host: &st
             );
             Response::from_parts(parts, IdleTimeout::new(body, IDLE_TIMEOUT).boxed_unsync())
         }
-        Err(error) => failure(shared, reason_of(&error)),
+        Err(error) => failure(shared, host, reason_of(&error)),
     }
 }
 
@@ -221,5 +221,6 @@ mod tests {
         let mut idle = IdleTimeout::new(body, Duration::from_millis(50));
         let error = idle.frame().await.unwrap().unwrap_err();
         assert!(error.downcast_ref::<IdleExpired>().is_some());
+        assert_eq!(reason_of(error.as_ref()), Reason::Timeout);
     }
 }

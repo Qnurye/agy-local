@@ -40,6 +40,7 @@ pub const HTTPS_PORT: u16 = 443;
 pub const TCP_TIMEOUT: Duration = Duration::from_secs(3);
 pub const PROXY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TLS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DOH_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub const MAX_CONNECT_HEADER: usize = 16 * 1024;
 pub const MAX_DOH_RESPONSE: usize = 64 * 1024;
@@ -114,6 +115,9 @@ fn find_reason(error: &(dyn StdError + 'static)) -> Option<Reason> {
     while let Some(error) = current {
         if let Some(upstream) = error.downcast_ref::<UpstreamError>() {
             return Some(upstream.reason);
+        }
+        if error.downcast_ref::<crate::daemon::proxy::IdleExpired>().is_some() {
+            return Some(Reason::Timeout);
         }
         if let Some(io) = error.downcast_ref::<io::Error>() {
             if io.kind() == io::ErrorKind::TimedOut {
@@ -227,45 +231,87 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
 
 pub type BoxStream = Box<dyn Stream>;
 
-pub async fn happy_eyeballs(addrs: &[SocketAddr], delay: Duration, attempt: Duration) -> io::Result<TcpStream> {
-    let mut queue: VecDeque<SocketAddr> = addrs.iter().copied().collect();
+fn canonical_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+fn is_own_listener(addr: SocketAddr, listeners: &[SocketAddr]) -> bool {
+    let addr = canonical_addr(addr);
+    listeners.iter().any(|listener| {
+        let listener = canonical_addr(*listener);
+        listener == addr
+            || (listener.port() == addr.port()
+                && ((listener.ip().is_unspecified() && addr.ip().is_loopback())
+                    || (addr.ip().is_unspecified() && listener.ip().is_loopback())))
+    })
+}
+
+async fn race_staggered<T, E, I, F, Fut>(
+    items: impl IntoIterator<Item = I>,
+    delay: Duration,
+    empty_error: E,
+    on_join_error: impl Fn(tokio::task::JoinError) -> E,
+    mut make: F,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(I) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
+{
+    let mut queue: VecDeque<I> = items.into_iter().collect();
     let mut running = JoinSet::new();
-    let mut last_error = io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses to connect to");
-    let spawn = |running: &mut JoinSet<io::Result<TcpStream>>, addr: SocketAddr| {
-        running.spawn(async move {
-            tokio::time::timeout(attempt, TcpStream::connect(addr))
-                .await
-                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("connect to {addr} timed out"))))
-        });
-    };
+    let mut last_error = empty_error;
     loop {
         if running.is_empty() {
             match queue.pop_front() {
-                Some(addr) => spawn(&mut running, addr),
+                Some(item) => {
+                    running.spawn(make(item));
+                }
                 None => return Err(last_error),
             }
         }
         let joined = tokio::select! {
             joined = running.join_next() => joined,
             _ = tokio::time::sleep(delay), if !queue.is_empty() => {
-                if let Some(addr) = queue.pop_front() {
-                    spawn(&mut running, addr);
+                if let Some(item) = queue.pop_front() {
+                    running.spawn(make(item));
                 }
                 continue;
             }
         };
         match joined {
-            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Ok(value))) => return Ok(value),
             Some(Ok(Err(error))) => {
                 last_error = error;
-                if let Some(addr) = queue.pop_front() {
-                    spawn(&mut running, addr);
+                if let Some(item) = queue.pop_front() {
+                    running.spawn(make(item));
                 }
             }
-            Some(Err(join)) => last_error = io::Error::other(join.to_string()),
+            Some(Err(join)) => last_error = on_join_error(join),
             None => {}
         }
     }
+}
+
+pub async fn happy_eyeballs(addrs: &[SocketAddr], delay: Duration, attempt: Duration) -> io::Result<TcpStream> {
+    race_staggered(
+        addrs.iter().copied(),
+        delay,
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses to connect to"),
+        |join| io::Error::other(join.to_string()),
+        move |addr| async move {
+            tokio::time::timeout(attempt, TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connect to {addr} timed out"),
+                    ))
+                })
+        },
+    )
+    .await
 }
 
 pub async fn http_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -329,6 +375,54 @@ impl Established {
     }
 }
 
+async fn connect_through_proxy(
+    proxy_addrs: &[SocketAddr],
+    listeners: &[SocketAddr],
+    proxy: &ProxyUrl,
+    target: &Target,
+) -> Result<(BoxStream, SocketAddr), UpstreamError> {
+    let tcp = happy_eyeballs(proxy_addrs, HAPPY_EYEBALLS_DELAY, TCP_TIMEOUT)
+        .await
+        .map_err(UpstreamError::io)?;
+    let peer = tcp.peer_addr().map_err(UpstreamError::io)?;
+    if is_own_listener(peer, listeners) {
+        return Err(UpstreamError::new(
+            Reason::Loop,
+            format!("proxy peer {peer} is agy-local's own listener"),
+        ));
+    }
+    let handshake = async {
+        match proxy.scheme() {
+            ProxyScheme::Http => {
+                let mut tcp = tcp;
+                http_connect(&mut tcp, &target.authority(), proxy.credentials()).await?;
+                Ok::<BoxStream, UpstreamError>(Box::new(tcp))
+            }
+            ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+                let socks = |e: tokio_socks::Error| UpstreamError::new(Reason::Connect, format!("SOCKS5 proxy: {e}"));
+                let stream = match (target, proxy.credentials()) {
+                    (Target::Domain(host, port), None) => {
+                        Socks5Stream::connect_with_socket(tcp, (host.as_str(), *port)).await
+                    }
+                    (Target::Domain(host, port), Some((user, pass))) => {
+                        Socks5Stream::connect_with_password_and_socket(tcp, (host.as_str(), *port), user, pass).await
+                    }
+                    (Target::Ip(addr), None) => Socks5Stream::connect_with_socket(tcp, *addr).await,
+                    (Target::Ip(addr), Some((user, pass))) => {
+                        Socks5Stream::connect_with_password_and_socket(tcp, *addr, user, pass).await
+                    }
+                }
+                .map_err(socks)?;
+                Ok(Box::new(stream) as BoxStream)
+            }
+        }
+    };
+    let stream = tokio::time::timeout(PROXY_TIMEOUT, handshake)
+        .await
+        .map_err(|_| UpstreamError::new(Reason::Timeout, "proxy handshake timed out"))??;
+    Ok((stream, peer))
+}
+
 pub struct Dialer {
     pub tls: Arc<ClientConfig>,
     pub doh_tls: Arc<ClientConfig>,
@@ -370,17 +464,7 @@ impl Dialer {
             }
             (RouteKind::ProxyIp, Some(proxy)) => {
                 let ips = self.resolve_doh(Some(proxy), net, host).await?;
-                let mut last = UpstreamError::new(Reason::NoRoute, "no addresses");
-                for ip in ips {
-                    match self
-                        .through_proxy(proxy, &Target::Ip(SocketAddr::new(ip, self.port)))
-                        .await
-                    {
-                        Ok(opened) => return Ok(opened),
-                        Err(error) => last = error,
-                    }
-                }
-                Err(last)
+                self.connect_proxy_ips(proxy, &ips).await
             }
             (_, None) => Err(UpstreamError::new(Reason::NoRoute, "proxy route without proxy")),
         }
@@ -406,22 +490,14 @@ impl Dialer {
         }
         let mut last = UpstreamError::new(Reason::Dns, "no DNS-over-HTTPS servers configured");
         for server in &self.doh_servers {
-            let attempt = async {
-                let (stream, _) = match proxy {
-                    Some(proxy) => {
-                        self.through_proxy(proxy, &Target::Ip(SocketAddr::new(*server, HTTPS_PORT)))
-                            .await?
+            match tokio::time::timeout(DOH_SERVER_TIMEOUT, self.doh_resolve_server(proxy, *server, host)).await {
+                Ok(Ok(records)) => match filter(&records, &self.self_addresses(net)) {
+                    Ok(answers) => {
+                        self.cache.put(&key, &answers, Instant::now());
+                        return Ok(interleave(&answers));
                     }
-                    None => self.connect_plain(&[SocketAddr::new(*server, HTTPS_PORT)]).await?,
-                };
-                self.doh_exchange(stream, *server, host).await
-            };
-            match tokio::time::timeout(PROXY_TIMEOUT, attempt).await {
-                Ok(Ok(records)) => {
-                    let answers = filter(&records, &self.self_addresses(net))?;
-                    self.cache.put(&key, &answers, Instant::now());
-                    return Ok(interleave(&answers));
-                }
+                    Err(error) => last = error.into(),
+                },
                 Ok(Err(error)) => last = error,
                 Err(_) => last = UpstreamError::new(Reason::Timeout, format!("DNS-over-HTTPS via {server} timed out")),
             }
@@ -429,8 +505,42 @@ impl Dialer {
         Err(last)
     }
 
-    async fn doh_exchange(&self, stream: BoxStream, server: IpAddr, host: &str) -> Result<Vec<Record>, UpstreamError> {
+    async fn doh_resolve_server(
+        &self,
+        proxy: Option<&ProxyUrl>,
+        server: IpAddr,
+        host: &str,
+    ) -> Result<Vec<Record>, UpstreamError> {
+        let (aaaa, a) = tokio::join!(
+            self.doh_query(proxy, server, host, RecordType::AAAA),
+            self.doh_query(proxy, server, host, RecordType::A),
+        );
+        match (aaaa, a) {
+            (Ok(mut first), Ok(second)) => {
+                first.extend(second);
+                Ok(first)
+            }
+            (Ok(records), Err(_)) | (Err(_), Ok(records)) if !records.is_empty() => Ok(records),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    async fn doh_query(
+        &self,
+        proxy: Option<&ProxyUrl>,
+        server: IpAddr,
+        host: &str,
+        record_type: RecordType,
+    ) -> Result<Vec<Record>, UpstreamError> {
         let dns = |e: &dyn fmt::Display| UpstreamError::new(Reason::Dns, format!("DNS-over-HTTPS via {server}: {e}"));
+        let query = build_query(host, record_type)?;
+        let (stream, _) = match proxy {
+            Some(proxy) => {
+                self.through_proxy(proxy, &Target::Ip(SocketAddr::new(server, HTTPS_PORT)))
+                    .await?
+            }
+            None => self.connect_plain(&[SocketAddr::new(server, HTTPS_PORT)]).await?,
+        };
         let stream = self
             .handshake(self.doh_tls.clone(), stream, ServerName::IpAddress(server.into()))
             .await?;
@@ -442,28 +552,23 @@ impl Dialer {
             IpAddr::V6(v6) => format!("[{v6}]"),
             IpAddr::V4(v4) => v4.to_string(),
         };
-        let mut records = Vec::new();
-        for record_type in [RecordType::AAAA, RecordType::A] {
-            let query = build_query(host, record_type)?;
-            let request = Request::post(DOH_PATH)
-                .header(HOST, &authority)
-                .header(CONTENT_TYPE, "application/dns-message")
-                .header(ACCEPT, "application/dns-message")
-                .body(Full::new(Bytes::from(query)))
-                .map_err(|e| dns(&e))?;
-            sender.ready().await.map_err(|e| dns(&e))?;
-            let response = sender.send_request(request).await.map_err(|e| dns(&e))?;
-            if !response.status().is_success() {
-                return Err(dns(&format!("status {}", response.status())));
-            }
-            let body = Limited::new(response.into_body(), MAX_DOH_RESPONSE)
-                .collect()
-                .await
-                .map_err(|e| dns(&e))?
-                .to_bytes();
-            records.extend(parse_response(&body)?);
+        let request = Request::post(DOH_PATH)
+            .header(HOST, &authority)
+            .header(CONTENT_TYPE, "application/dns-message")
+            .header(ACCEPT, "application/dns-message")
+            .body(Full::new(Bytes::from(query)))
+            .map_err(|e| dns(&e))?;
+        sender.ready().await.map_err(|e| dns(&e))?;
+        let response = sender.send_request(request).await.map_err(|e| dns(&e))?;
+        if !response.status().is_success() {
+            return Err(dns(&format!("status {}", response.status())));
         }
-        Ok(records)
+        let body = Limited::new(response.into_body(), MAX_DOH_RESPONSE)
+            .collect()
+            .await
+            .map_err(|e| dns(&e))?
+            .to_bytes();
+        Ok(parse_response(&body)?)
     }
 
     async fn connect_plain(&self, addrs: &[SocketAddr]) -> Result<(BoxStream, SocketAddr), UpstreamError> {
@@ -503,7 +608,7 @@ impl Dialer {
         let allowed: Vec<SocketAddr> = addrs
             .iter()
             .copied()
-            .filter(|addr| !self.listeners.contains(addr))
+            .filter(|addr| !is_own_listener(*addr, &self.listeners))
             .collect();
         if allowed.is_empty() {
             return Err(UpstreamError::new(
@@ -514,45 +619,32 @@ impl Dialer {
         Ok(allowed)
     }
 
+    async fn connect_proxy_ips(&self, proxy: &ProxyUrl, ips: &[IpAddr]) -> Result<(BoxStream, SocketAddr), UpstreamError> {
+        let proxy_addrs = Arc::new(self.proxy_addresses(proxy).await?);
+        let listeners = Arc::new(self.listeners.clone());
+        let proxy = proxy.clone();
+        let port = self.port;
+        race_staggered(
+            ips.iter().copied(),
+            HAPPY_EYEBALLS_DELAY,
+            UpstreamError::new(Reason::NoRoute, "no addresses"),
+            |join| UpstreamError::new(Reason::Connect, join.to_string()),
+            move |ip| {
+                let proxy_addrs = proxy_addrs.clone();
+                let listeners = listeners.clone();
+                let proxy = proxy.clone();
+                async move {
+                    connect_through_proxy(&proxy_addrs, &listeners, &proxy, &Target::Ip(SocketAddr::new(ip, port)))
+                        .await
+                }
+            },
+        )
+        .await
+    }
+
     async fn through_proxy(&self, proxy: &ProxyUrl, target: &Target) -> Result<(BoxStream, SocketAddr), UpstreamError> {
         let addrs = self.proxy_addresses(proxy).await?;
-        let tcp = happy_eyeballs(&addrs, HAPPY_EYEBALLS_DELAY, TCP_TIMEOUT)
-            .await
-            .map_err(UpstreamError::io)?;
-        let peer = tcp.peer_addr().map_err(UpstreamError::io)?;
-        if self.listeners.contains(&peer) {
-            return Err(UpstreamError::new(Reason::Loop, format!("proxy peer {peer} is agy-local's own listener")));
-        }
-        let handshake = async {
-            match proxy.scheme() {
-                ProxyScheme::Http => {
-                    let mut tcp = tcp;
-                    http_connect(&mut tcp, &target.authority(), proxy.credentials()).await?;
-                    Ok::<BoxStream, UpstreamError>(Box::new(tcp))
-                }
-                ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
-                    let socks = |e: tokio_socks::Error| UpstreamError::new(Reason::Connect, format!("SOCKS5 proxy: {e}"));
-                    let stream = match (target, proxy.credentials()) {
-                        (Target::Domain(host, port), None) => {
-                            Socks5Stream::connect_with_socket(tcp, (host.as_str(), *port)).await
-                        }
-                        (Target::Domain(host, port), Some((user, pass))) => {
-                            Socks5Stream::connect_with_password_and_socket(tcp, (host.as_str(), *port), user, pass).await
-                        }
-                        (Target::Ip(addr), None) => Socks5Stream::connect_with_socket(tcp, *addr).await,
-                        (Target::Ip(addr), Some((user, pass))) => {
-                            Socks5Stream::connect_with_password_and_socket(tcp, *addr, user, pass).await
-                        }
-                    }
-                    .map_err(socks)?;
-                    Ok(Box::new(stream) as BoxStream)
-                }
-            }
-        };
-        let stream = tokio::time::timeout(PROXY_TIMEOUT, handshake)
-            .await
-            .map_err(|_| UpstreamError::new(Reason::Timeout, "proxy handshake timed out"))??;
-        Ok((stream, peer))
+        connect_through_proxy(&addrs, &self.listeners, proxy, target).await
     }
 
     async fn handshake(
@@ -812,6 +904,11 @@ mod tests {
         assert_eq!(reason_of(&wrapped), Reason::Tls);
         assert_eq!(reason_of(&UpstreamError::new(Reason::Dns, "x")), Reason::Dns);
         assert_eq!(reason_of(&io::Error::new(io::ErrorKind::TimedOut, "slow")), Reason::Timeout);
+        assert_eq!(reason_of(&crate::daemon::proxy::IdleExpired(Duration::from_secs(600))), Reason::Timeout);
+        assert_eq!(
+            reason_of(&io::Error::other(crate::daemon::proxy::IdleExpired(Duration::from_secs(600)))),
+            Reason::Timeout
+        );
         assert_eq!(reason_of(&io::Error::other("other")), Reason::Connect);
         assert_eq!(
             reason_of(&io::Error::new(io::ErrorKind::InvalidData, super::super::verify::loop_error())),
@@ -819,5 +916,16 @@ mod tests {
         );
         assert_eq!(UpstreamError::from(ResolveError::ResolvesToSelf).reason, Reason::Loop);
         assert_eq!(UpstreamError::from(ResolveError::Empty).reason, Reason::Dns);
+    }
+
+    #[test]
+    fn own_listener_canonicalizes_ipv4_mapped_ipv6() {
+        let listeners: Vec<SocketAddr> = vec!["127.0.0.1:443".parse().unwrap(), "[::1]:443".parse().unwrap()];
+        assert!(is_own_listener("[::ffff:127.0.0.1]:443".parse().unwrap(), &listeners));
+        assert!(is_own_listener("127.0.0.1:443".parse().unwrap(), &listeners));
+        assert!(is_own_listener("[::1]:443".parse().unwrap(), &listeners));
+        assert!(is_own_listener("0.0.0.0:443".parse().unwrap(), &listeners));
+        assert!(!is_own_listener("[::ffff:127.0.0.1]:7890".parse().unwrap(), &listeners));
+        assert!(!is_own_listener("127.0.0.1:7890".parse().unwrap(), &listeners));
     }
 }
