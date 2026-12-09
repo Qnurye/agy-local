@@ -3,7 +3,9 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-RELEASE_HOST=${RELEASE_HOST:?set RELEASE_HOST to the host that serves /agy-local/v<version>/agy-local}
+RELEASE_HOST=${RELEASE_HOST:-}
+RELEASE_BASE_URL=${RELEASE_BASE_URL:-}
+GH_REPO=${GH_REPO:-${GITHUB_REPOSITORY:-}}
 SIGN_IDENTITY=${SIGN_IDENTITY:-}
 TEAM_ID=${TEAM_ID:-}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
@@ -13,6 +15,17 @@ export MACOSX_DEPLOYMENT_TARGET=12.0
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || { echo "cannot read the package version from Cargo.toml" >&2; exit 1; }
+
+if [ -n "$RELEASE_BASE_URL" ]; then
+	DOWNLOAD_URL="${RELEASE_BASE_URL%/}/v$version/agy-local"
+elif [ -n "$RELEASE_HOST" ]; then
+	DOWNLOAD_URL="https://$RELEASE_HOST/agy-local/v$version/agy-local"
+elif [ -n "$GH_REPO" ]; then
+	DOWNLOAD_URL=
+else
+	echo "set RELEASE_BASE_URL, RELEASE_HOST, or GH_REPO" >&2
+	exit 1
+fi
 
 for crate in openssl-sys aws-lc-sys; do
 	if cargo tree --locked -i "$crate" >/dev/null 2>&1; then
@@ -63,11 +76,11 @@ sed \
 	-e "s|^VERSION=.*|VERSION=$version|" \
 	-e "s|@SHA256@|$sha|g" \
 	-e "s|@TEAM_ID@|$TEAM_ID|g" \
-	-e "s|@RELEASE_HOST@|$RELEASE_HOST|g" \
+	-e "s|@DOWNLOAD_URL@|$DOWNLOAD_URL|g" \
+	-e "s|@GH_REPO@|$GH_REPO|g" \
 	scripts/install.sh >"$DIST/install.sh"
 chmod 0755 "$DIST/install.sh"
 sh -n "$DIST/install.sh"
 echo "$sha  agy-local" >"$DIST/agy-local.sha256"
 
 echo "agy-local $version ($archs) sha256 $sha" >&2
-echo "upload $DIST/agy-local to https://$RELEASE_HOST/agy-local/v$version/agy-local and $DIST/install.sh to https://$RELEASE_HOST/agy-local/latest/install.sh" >&2

@@ -4,7 +4,8 @@ set -eu
 VERSION=1.0.0
 SHA256='@SHA256@'
 TEAM_ID='@TEAM_ID@'
-URL="https://@RELEASE_HOST@/agy-local/v$VERSION/agy-local"
+URL='@DOWNLOAD_URL@'
+GH_REPO='@GH_REPO@'
 DEST=/usr/local/bin/agy-local
 
 [ "$(uname -s)" = Darwin ] || { echo "agy-local only supports macOS" >&2; exit 1; }
@@ -15,7 +16,19 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/agy-local" "$URL"
+case $URL in
+	https://*)
+		/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/agy-local" "$URL"
+		;;
+	*)
+		case $GH_REPO in
+			'' | @*@) echo "install.sh has neither a download URL nor a GitHub repository configured" >&2; exit 1 ;;
+		esac
+		command -v gh >/dev/null 2>&1 || { echo "gh CLI is required to download from private repo $GH_REPO" >&2; exit 1; }
+		gh release download "v$VERSION" -R "$GH_REPO" -p agy-local -D "$tmp"
+		;;
+esac
+
 echo "$SHA256  $tmp/agy-local" | /usr/bin/shasum -a 256 -c - >/dev/null
 case $TEAM_ID in
 	'' | @*@) ;;

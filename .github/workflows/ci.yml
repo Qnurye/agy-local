@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check forbidden native TLS crates
+        run: |
+          for crate in openssl-sys aws-lc-sys; do
+            if cargo tree --locked -i "$crate" >/dev/null 2>&1; then
+              echo "forbidden dependency: $crate" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run unit and integration tests
+        run: cargo test --locked
+
+      - name: Run fault-injection tests
+        run: cargo test --locked --features fault-injection
+
+      - name: Run clippy
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features fault-injection -- -D warnings
+
+      - name: Check shell scripts
+        run: |
+          sh -n scripts/install.sh
+          sh -n scripts/build-release.sh
