@@ -34,7 +34,7 @@ if [ "$downloaded" -eq 0 ]; then
 	if command -v gh >/dev/null 2>&1; then
 		gh release download "v$VERSION" -R "$GH_REPO" -p agy-local -D "$tmp"
 	else
-		echo "failed to download agy-local from $URL (if $GH_REPO is private, install and authenticate gh CLI)" >&2
+		echo "failed to download agy-local from $URL" >&2
 		exit 1
 	fi
 fi
