@@ -16,18 +16,28 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+downloaded=0
 case $URL in
 	https://*)
-		/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/agy-local" "$URL"
-		;;
-	*)
-		case $GH_REPO in
-			'' | @*@) echo "install.sh has neither a download URL nor a GitHub repository configured" >&2; exit 1 ;;
-		esac
-		command -v gh >/dev/null 2>&1 || { echo "gh CLI is required to download from private repo $GH_REPO" >&2; exit 1; }
-		gh release download "v$VERSION" -R "$GH_REPO" -p agy-local -D "$tmp"
+		if /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$tmp/agy-local" "$URL" 2>/dev/null; then
+			downloaded=1
+		fi
 		;;
 esac
+if [ "$downloaded" -eq 0 ]; then
+	case $GH_REPO in
+		'' | @*@)
+			echo "failed to download agy-local from $URL" >&2
+			exit 1
+			;;
+	esac
+	if command -v gh >/dev/null 2>&1; then
+		gh release download "v$VERSION" -R "$GH_REPO" -p agy-local -D "$tmp"
+	else
+		echo "failed to download agy-local from $URL (if $GH_REPO is private, install and authenticate gh CLI)" >&2
+		exit 1
+	fi
+fi
 
 echo "$SHA256  $tmp/agy-local" | /usr/bin/shasum -a 256 -c - >/dev/null
 case $TEAM_ID in

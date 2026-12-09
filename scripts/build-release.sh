@@ -21,7 +21,7 @@ if [ -n "$RELEASE_BASE_URL" ]; then
 elif [ -n "$RELEASE_HOST" ]; then
 	DOWNLOAD_URL="https://$RELEASE_HOST/agy-local/v$version/agy-local"
 elif [ -n "$GH_REPO" ]; then
-	DOWNLOAD_URL=
+	DOWNLOAD_URL="https://github.com/$GH_REPO/releases/download/v$version/agy-local"
 else
 	echo "set RELEASE_BASE_URL, RELEASE_HOST, or GH_REPO" >&2
 	exit 1

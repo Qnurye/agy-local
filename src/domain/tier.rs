@@ -335,7 +335,9 @@ mod tests {
 
     fn within(limit: std::time::Duration, path: PathBuf) -> Result<Payload, PayloadError> {
         let (done, outcome) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(Payload::from_file(&path, Tier::Ultra)));
+        std::thread::spawn(move || {
+            let _ = done.send(Payload::from_file(&path, Tier::Ultra));
+        });
         outcome.recv_timeout(limit).expect("payload read must not block")
     }
 
