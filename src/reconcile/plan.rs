@@ -1,0 +1,479 @@
+use time::OffsetDateTime;
+
+use super::observe::Observed;
+use crate::domain::{
+    CaId, Desired, Digest, Generation, Hostname, HostsError, HostsView, ManagedHosts, Payload,
+    ServingConfig, Snapshot, Target, TlsRef, UpstreamPolicy,
+};
+use crate::legacy::LegacyAction;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlsChoice {
+    Existing(TlsRef),
+    Issued(CaId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitSpec {
+    pub generation: Generation,
+    pub payload: Payload,
+    pub hosts: ManagedHosts,
+    pub upstream: UpstreamPolicy,
+    pub tls: TlsChoice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub generation: Generation,
+    pub expected_paid_tier_id: String,
+    pub hosts: ManagedHosts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    PreflightPorts,
+    EnsureDirs,
+    InstallHelper,
+    RestoreHelper,
+    RemoveHelper,
+    RemoveHelperPrev,
+    IssuePki { id: CaId, hosts: ManagedHosts },
+    TrustCa { id: CaId },
+    VerifyChain { id: CaId, host: Hostname },
+    WriteCommitted(Box<CommitSpec>),
+    RestoreCommitted(Box<ServingConfig>),
+    RemoveCommitted,
+    InstallPlist,
+    Bootstrap,
+    Kickstart,
+    Bootout,
+    RemovePlist,
+    WaitHealthy(Generation),
+    Reload(Generation),
+    ProbeLoopback(Check),
+    WriteHosts(HostsView),
+    FlushDns,
+    AwaitDns(ManagedHosts),
+    VerifyRealPath(Check),
+    RetireCa { sha256: Digest, id: CaId },
+    PruneTls { keep: Option<CaId> },
+    PurgeLegacyHosts(ManagedHosts),
+    RemoveLegacyCa(Digest),
+    RemoveLegacyFile,
+    RemoveSocket,
+    RemoveStateDir,
+    RemoveLogDir,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    Internal,
+    Conflict,
+    TrustDenied,
+    DaemonUnhealthy,
+    VerifyFailed,
+}
+
+impl Step {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Step::PreflightPorts => "preflight-ports",
+            Step::EnsureDirs => "ensure-dirs",
+            Step::InstallHelper => "install-helper",
+            Step::RestoreHelper => "restore-helper",
+            Step::RemoveHelper => "remove-helper",
+            Step::RemoveHelperPrev => "remove-helper-prev",
+            Step::IssuePki { .. } => "issue-pki",
+            Step::TrustCa { .. } => "trust-ca",
+            Step::VerifyChain { .. } => "verify-chain",
+            Step::WriteCommitted(_) => "write-committed",
+            Step::RestoreCommitted(_) => "restore-committed",
+            Step::RemoveCommitted => "remove-committed",
+            Step::InstallPlist => "install-plist",
+            Step::Bootstrap => "bootstrap",
+            Step::Kickstart => "kickstart",
+            Step::Bootout => "bootout",
+            Step::RemovePlist => "remove-plist",
+            Step::WaitHealthy(_) => "wait-healthy",
+            Step::Reload(_) => "reload",
+            Step::ProbeLoopback(_) => "probe-loopback",
+            Step::WriteHosts(_) => "write-hosts",
+            Step::FlushDns => "flush-dns",
+            Step::AwaitDns(_) => "await-dns",
+            Step::VerifyRealPath(_) => "verify",
+            Step::RetireCa { .. } => "retire-ca",
+            Step::PruneTls { .. } => "prune-tls",
+            Step::PurgeLegacyHosts(_) => "purge-legacy-hosts",
+            Step::RemoveLegacyCa(_) => "remove-legacy-ca",
+            Step::RemoveLegacyFile => "remove-legacy-file",
+            Step::RemoveSocket => "remove-socket",
+            Step::RemoveStateDir => "remove-state-dir",
+            Step::RemoveLogDir => "remove-log-dir",
+        }
+    }
+
+    pub fn failure_kind(&self) -> FailureKind {
+        match self {
+            Step::PreflightPorts | Step::WriteHosts(_) | Step::PurgeLegacyHosts(_) => {
+                FailureKind::Conflict
+            }
+            Step::TrustCa { .. } => FailureKind::TrustDenied,
+            Step::InstallPlist
+            | Step::Bootstrap
+            | Step::Kickstart
+            | Step::WaitHealthy(_)
+            | Step::Reload(_) => FailureKind::DaemonUnhealthy,
+            Step::VerifyChain { .. }
+            | Step::ProbeLoopback(_)
+            | Step::AwaitDns(_)
+            | Step::VerifyRealPath(_) => FailureKind::VerifyFailed,
+            _ => FailureKind::Internal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub steps: Vec<Step>,
+    pub generation: Option<Generation>,
+    pub residue: Vec<String>,
+}
+
+impl Plan {
+    pub fn names(&self) -> Vec<&'static str> {
+        self.steps.iter().map(Step::name).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    #[error(transparent)]
+    Hosts(#[from] HostsError),
+}
+
+pub fn plan(observed: &Observed, target: &Target, now: OffsetDateTime) -> Result<Plan, PlanError> {
+    match target {
+        Target::Active(desired) => plan_active(observed, desired, now),
+        Target::Restore(snapshot) => Ok(plan_restore(observed, snapshot)),
+        Target::Dormant => Ok(plan_release(observed, false)),
+        Target::Absent => Ok(plan_release(observed, true)),
+        Target::PurgeLegacy(_) => Ok(plan_purge_legacy(observed)),
+    }
+}
+
+fn next_generation(o: &Observed) -> Generation {
+    let committed = o.committed.as_ref().map(|c| c.generation);
+    let running = o.daemon.as_ref().map(|d| d.generation);
+    committed
+        .max(running)
+        .map(Generation::next)
+        .unwrap_or(Generation::FIRST)
+}
+
+fn tls_reusable(o: &Observed, config: &ServingConfig, hosts: &ManagedHosts, now: OffsetDateTime) -> bool {
+    o.tls.as_ref().is_some_and(|disk| {
+        disk.id == config.tls.id
+            && disk.leaf.sha256 == config.tls.leaf_sha256
+            && disk.ca_sha256 == config.tls.ca_sha256
+            && disk.key_present
+            && disk.leaf.covers(hosts)
+            && disk.leaf.fresh_at(now)
+    }) && o.trusted(&config.tls.ca_sha256)
+}
+
+fn healthy_generation(o: &Observed) -> Option<Generation> {
+    o.daemon
+        .as_ref()
+        .filter(|status| status.version == crate::version())
+        .map(|status| status.generation)
+}
+
+fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<Plan, PlanError> {
+    let doc = o.hosts.as_ref().map_err(|e| PlanError::Hosts(e.clone()))?;
+    let target_view = doc.active_view(&desired.hosts, desired.disable_conflicting_hosts)?;
+    let mut steps = Vec::new();
+
+    if !o.job_loaded {
+        steps.push(Step::PreflightPorts);
+    }
+    if !o.dirs_ready {
+        steps.push(Step::EnsureDirs);
+    }
+    let helper_replaced = o.helper_sha256 != Some(o.self_sha256);
+    if helper_replaced {
+        steps.push(Step::InstallHelper);
+    }
+
+    let committed = o.committed.as_ref();
+    let released_block = committed.is_some_and(|c| c.hosts != desired.hosts) && doc.has_block();
+    if released_block {
+        steps.push(Step::WriteHosts(HostsView {
+            block: None,
+            disabled: doc.view().disabled,
+        }));
+        steps.push(Step::FlushDns);
+    }
+
+    let reusable = committed
+        .filter(|c| tls_reusable(o, c, &desired.hosts, now))
+        .map(|c| c.tls.clone());
+    let tls = match &reusable {
+        Some(existing) => TlsChoice::Existing(existing.clone()),
+        None => {
+            let id = desired.fresh_ca;
+            steps.push(Step::IssuePki {
+                id,
+                hosts: desired.hosts.clone(),
+            });
+            steps.push(Step::TrustCa { id });
+            steps.push(Step::VerifyChain {
+                id,
+                host: desired.hosts.primary().clone(),
+            });
+            TlsChoice::Issued(id)
+        }
+    };
+
+    let unchanged = reusable.is_some() && committed.is_some_and(|c| c.serves(desired));
+    let generation = match committed {
+        Some(c) if unchanged => c.generation,
+        _ => next_generation(o),
+    };
+    if !unchanged {
+        steps.push(Step::WriteCommitted(Box::new(CommitSpec {
+            generation,
+            payload: desired.payload.clone(),
+            hosts: desired.hosts.clone(),
+            upstream: desired.upstream.clone(),
+            tls,
+        })));
+    }
+
+    let running = healthy_generation(o);
+    let daemon_changed = if !o.job_loaded {
+        steps.extend([Step::InstallPlist, Step::Bootstrap, Step::WaitHealthy(generation)]);
+        true
+    } else if !o.plist_matches {
+        steps.extend([
+            Step::Bootout,
+            Step::InstallPlist,
+            Step::Bootstrap,
+            Step::WaitHealthy(generation),
+        ]);
+        true
+    } else if helper_replaced || running.is_none() {
+        steps.extend([Step::Kickstart, Step::WaitHealthy(generation)]);
+        true
+    } else if running != Some(generation) {
+        steps.push(Step::Reload(generation));
+        true
+    } else {
+        false
+    };
+
+    let check = Check {
+        generation,
+        expected_paid_tier_id: desired.payload.expected_paid_tier_id().to_owned(),
+        hosts: desired.hosts.clone(),
+    };
+    if !unchanged || daemon_changed {
+        steps.push(Step::ProbeLoopback(check.clone()));
+    }
+    if released_block || doc.needs(&target_view) {
+        steps.push(Step::WriteHosts(target_view));
+    }
+    steps.extend([
+        Step::FlushDns,
+        Step::AwaitDns(desired.hosts.clone()),
+        Step::VerifyRealPath(check),
+    ]);
+
+    let keep_sha = reusable.as_ref().map(|t| t.ca_sha256);
+    for ca in &o.ledger.cas {
+        if Some(ca.sha256) != keep_sha {
+            steps.push(Step::RetireCa {
+                sha256: ca.sha256,
+                id: ca.id,
+            });
+        }
+    }
+    let keep_id = reusable.as_ref().map(|t| t.id).unwrap_or(desired.fresh_ca);
+    if o.tls_ids.iter().any(|id| *id != keep_id) {
+        steps.push(Step::PruneTls { keep: Some(keep_id) });
+    }
+    if (helper_replaced && o.helper_sha256.is_some()) || o.helper_prev {
+        steps.push(Step::RemoveHelperPrev);
+    }
+    Ok(Plan {
+        steps,
+        generation: Some(generation),
+        residue: Vec::new(),
+    })
+}
+
+pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
+    let mut steps = Vec::new();
+    let mut residue = Vec::new();
+    match &o.hosts {
+        Ok(doc) if doc.needs(&snapshot.hosts) => {
+            steps.push(Step::WriteHosts(snapshot.hosts.clone()));
+            steps.push(Step::FlushDns);
+        }
+        Ok(_) => {}
+        Err(e) => residue.push(format!("cannot restore /etc/hosts: {e}")),
+    }
+
+    let helper_restored = o.helper_sha256 != snapshot.helper_sha256
+        && snapshot.helper_sha256.is_some()
+        && o.helper_prev;
+    if helper_restored {
+        steps.push(Step::RestoreHelper);
+    }
+
+    match &snapshot.committed {
+        None => {
+            if o.job_loaded {
+                steps.push(Step::Bootout);
+            }
+            if o.plist_present {
+                steps.push(Step::RemovePlist);
+            }
+            if o.state_file_present {
+                steps.push(Step::RemoveCommitted);
+            }
+        }
+        Some(old) => {
+            if o.committed.as_ref() != Some(old) {
+                steps.push(Step::RestoreCommitted(Box::new(old.clone())));
+            }
+            if snapshot.job_loaded {
+                let running = healthy_generation(o);
+                if !o.job_loaded {
+                    steps.extend([
+                        Step::InstallPlist,
+                        Step::Bootstrap,
+                        Step::WaitHealthy(old.generation),
+                    ]);
+                } else if helper_restored || running.is_none() {
+                    steps.extend([Step::Kickstart, Step::WaitHealthy(old.generation)]);
+                } else if running != Some(old.generation) {
+                    steps.push(Step::Reload(old.generation));
+                }
+            } else {
+                if o.job_loaded {
+                    steps.push(Step::Bootout);
+                }
+                if o.plist_present {
+                    steps.push(Step::RemovePlist);
+                }
+            }
+        }
+    }
+
+    if snapshot.helper_sha256.is_none() && (o.helper_sha256.is_some() || o.helper_prev) {
+        steps.push(Step::RemoveHelper);
+    }
+    for ca in &o.ledger.cas {
+        if !snapshot.trusted_cas.contains(&ca.sha256) {
+            steps.push(Step::RetireCa {
+                sha256: ca.sha256,
+                id: ca.id,
+            });
+        }
+    }
+    let keep = snapshot.committed.as_ref().map(|c| c.tls.id);
+    if o.tls_ids.iter().any(|id| Some(*id) != keep) {
+        steps.push(Step::PruneTls { keep });
+    }
+    if o.helper_prev && !helper_restored && snapshot.helper_sha256.is_some() {
+        steps.push(Step::RemoveHelperPrev);
+    }
+    if snapshot.is_absent() {
+        if o.socket_present {
+            steps.push(Step::RemoveSocket);
+        }
+        if o.state_dir {
+            steps.push(Step::RemoveStateDir);
+        }
+        if o.log_dir {
+            steps.push(Step::RemoveLogDir);
+        }
+    }
+    Plan {
+        steps,
+        generation: snapshot.committed.as_ref().map(|c| c.generation),
+        residue,
+    }
+}
+
+fn plan_release(o: &Observed, uninstall: bool) -> Plan {
+    let mut steps = Vec::new();
+    let mut residue = Vec::new();
+    let released = HostsView::released();
+    match &o.hosts {
+        Ok(doc) if doc.needs(&released) => {
+            steps.push(Step::WriteHosts(released));
+            steps.push(Step::FlushDns);
+        }
+        Ok(_) => {}
+        Err(e) => residue.push(format!("cannot release /etc/hosts: {e}")),
+    }
+    if o.job_loaded {
+        steps.push(Step::Bootout);
+    }
+    if o.plist_present {
+        steps.push(Step::RemovePlist);
+    }
+    if !uninstall {
+        if o.helper_prev {
+            steps.push(Step::RemoveHelperPrev);
+        }
+        return Plan {
+            steps,
+            generation: None,
+            residue,
+        };
+    }
+    for ca in &o.ledger.cas {
+        steps.push(Step::RetireCa {
+            sha256: ca.sha256,
+            id: ca.id,
+        });
+    }
+    if o.helper_sha256.is_some() || o.helper_prev {
+        steps.push(Step::RemoveHelper);
+    }
+    if o.socket_present {
+        steps.push(Step::RemoveSocket);
+    }
+    if o.state_dir {
+        steps.push(Step::RemoveStateDir);
+    }
+    if o.log_dir {
+        steps.push(Step::RemoveLogDir);
+    }
+    Plan {
+        steps,
+        generation: None,
+        residue,
+    }
+}
+
+fn plan_purge_legacy(o: &Observed) -> Plan {
+    let mut steps = Vec::new();
+    for action in o.legacy.purge_actions() {
+        match action {
+            LegacyAction::RemoveHostsLines => {
+                steps.push(Step::PurgeLegacyHosts(o.legacy_hosts.clone()));
+                steps.push(Step::FlushDns);
+            }
+            LegacyAction::RemoveCa(sha256) => steps.push(Step::RemoveLegacyCa(sha256)),
+            LegacyAction::RemoveFile => steps.push(Step::RemoveLegacyFile),
+        }
+    }
+    Plan {
+        steps,
+        generation: None,
+        residue: Vec::new(),
+    }
+}

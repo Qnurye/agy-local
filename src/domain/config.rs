@@ -242,7 +242,7 @@ impl ProxyUrl {
         Ok(())
     }
 
-    fn full(&self) -> String {
+    pub fn to_url(&self) -> String {
         let auth = self
             .credentials
             .as_ref()
@@ -299,7 +299,7 @@ impl FromStr for ProxyUrl {
 
 impl Serialize for ProxyUrl {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.full())
+        serializer.serialize_str(&self.to_url())
     }
 }
 
