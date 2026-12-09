@@ -162,6 +162,10 @@ impl World {
         self.state().files.get(path).map(|(bytes, _)| bytes.clone())
     }
 
+    pub fn file_mode(&self, path: &Path) -> Option<FileMode> {
+        self.state().files.get(path).map(|(_, mode)| *mode)
+    }
+
     pub fn put_file(&self, path: &Path, bytes: &[u8], mode: FileMode) {
         self.state()
             .files
@@ -169,8 +173,9 @@ impl World {
     }
 
     pub fn committed(&self) -> Option<ServingConfig> {
-        self.file(&self.layout.state())
-            .and_then(|bytes| ServingConfig::from_json(&bytes).ok())
+        let state = self.file(&self.layout.state())?;
+        let auth = self.file(&self.layout.proxy_auth());
+        ServingConfig::from_storage(&state, auth.as_deref()).ok()
     }
 
     pub fn ledger(&self) -> OwnedLedger {
@@ -263,10 +268,14 @@ impl World {
         let version = helper
             .and_then(|bytes| state.versions.get(&bytes).cloned())
             .unwrap_or_else(|| agy_local::version().to_owned());
+        let auth = state
+            .files
+            .get(&layout.proxy_auth())
+            .map(|(bytes, _)| bytes.as_slice());
         let config = state
             .files
             .get(&layout.state())
-            .and_then(|(bytes, _)| ServingConfig::from_json(bytes).ok());
+            .and_then(|(bytes, _)| ServingConfig::from_storage(bytes, auth).ok());
         let refuse = state.fail.remove("daemon-start");
         state.daemon = match (helper_ok, config, refuse) {
             (true, Some(config), false) => {

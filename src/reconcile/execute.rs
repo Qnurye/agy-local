@@ -164,10 +164,11 @@ impl<'m, 'a> Executor<'m, 'a> {
                 self.update_ledger(|ledger| ledger.mark_trusted(&sha))?;
             }
             Step::WriteCommitted(spec) => self.commit(spec)?,
-            Step::RestoreCommitted(config) => {
-                files.write_atomic(&layout.state(), &config.to_json(), FileMode::PUBLIC)?
+            Step::RestoreCommitted(config) => self.write_committed(config)?,
+            Step::RemoveCommitted => {
+                files.remove(&layout.state())?;
+                files.remove(&layout.proxy_auth())?;
             }
-            Step::RemoveCommitted => files.remove(&layout.state())?,
             Step::InstallPlist => {
                 files.write_atomic(&layout.plist, &render_plist(layout), FileMode::PUBLIC)?
             }
@@ -284,6 +285,22 @@ impl<'m, 'a> Executor<'m, 'a> {
         })
     }
 
+    fn write_committed(&self, config: &ServingConfig) -> Result<(), StepFailure> {
+        let layout = &self.m.layout;
+        let files = self.m.files;
+        match config.proxy_auth_json() {
+            Some(auth) => {
+                files.write_atomic(&layout.proxy_auth(), &auth, FileMode::PROXY_AUTH)?;
+                files.write_atomic(&layout.state(), &config.to_json(), FileMode::PUBLIC)?;
+            }
+            None => {
+                files.write_atomic(&layout.state(), &config.to_json(), FileMode::PUBLIC)?;
+                files.remove(&layout.proxy_auth())?;
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&self, spec: &CommitSpec) -> Result<(), StepFailure> {
         let tls = match &spec.tls {
             TlsChoice::Existing(tls) => tls.clone(),
@@ -297,10 +314,7 @@ impl<'m, 'a> Executor<'m, 'a> {
             tls,
             committed_at: self.now,
         };
-        self.m
-            .files
-            .write_atomic(&self.m.layout.state(), &config.to_json(), FileMode::PUBLIC)?;
-        Ok(())
+        self.write_committed(&config)
     }
 
     fn wait_healthy(&self, generation: Generation, version: Option<&str>) -> Result<(), StepFailure> {

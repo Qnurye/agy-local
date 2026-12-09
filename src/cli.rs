@@ -109,6 +109,8 @@ pub struct ElevatedArgs {
     pub json: bool,
     #[arg(long = "caller-proxy", hide = true)]
     pub caller_proxy: Option<String>,
+    #[arg(long = "caller-proxy-file", hide = true)]
+    pub caller_proxy_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -219,10 +221,32 @@ pub fn desired(args: &StartArgs, caller_proxy: Option<ProxyUrl>) -> Result<Desir
 }
 
 fn caller_proxy(args: &ElevatedArgs) -> Result<Option<ProxyUrl>, String> {
+    if let Some(path) = &args.caller_proxy_file {
+        return privilege::read_and_unlink_caller_proxy_file(path).map(Some);
+    }
     match &args.caller_proxy {
         Some(url) => ProxyUrl::parse(url).map(Some).map_err(|e| e.to_string()),
         None => Ok(privilege::caller_proxy(|name| std::env::var(name).ok())),
     }
+}
+
+fn strip_caller_proxy_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if text == privilege::CALLER_PROXY_FLAG || text == privilege::CALLER_PROXY_FILE_FLAG {
+            let _ = iter.next();
+            continue;
+        }
+        if text.starts_with(&format!("{}=", privilege::CALLER_PROXY_FLAG))
+            || text.starts_with(&format!("{}=", privilege::CALLER_PROXY_FILE_FLAG))
+        {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 fn self_exe() -> io::Result<PathBuf> {
@@ -234,7 +258,7 @@ enum Privilege {
     Delegated(Exit),
 }
 
-fn elevate(args: &ElevatedArgs, command: &str) -> Privilege {
+fn elevate(args: &ElevatedArgs, command: &str, proxy: Option<&ProxyUrl>) -> Privilege {
     if privilege::is_root() {
         return Privilege::Root;
     }
@@ -252,13 +276,9 @@ fn elevate(args: &ElevatedArgs, command: &str) -> Privilege {
         Ok(exe) => exe,
         Err(error) => return Privilege::Delegated(report_failure(args.json, command, Exit::INTERNAL, &format!("cannot locate own executable: {error}"), &[], &[])),
     };
-    let proxy = if args.caller_proxy.is_some() {
-        None
-    } else {
-        privilege::caller_proxy(|name| std::env::var(name).ok())
-    };
-    let forwarded: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match privilege::reexec_with_sudo(&exe, &forwarded, proxy.as_ref()) {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let forwarded = strip_caller_proxy_args(&raw);
+    match privilege::reexec_with_sudo(&exe, &forwarded, proxy) {
         Ok(status) => Privilege::Delegated(Exit(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))),
         Err(ElevationError::Refused) => Privilege::Delegated(report_failure(args.json, command, Exit::PRIVILEGE, "sudo authentication failed or was cancelled", &[], &[])),
         Err(ElevationError::Io(error)) => Privilege::Delegated(report_failure(args.json, command, Exit::PRIVILEGE, &format!("cannot run sudo: {error}"), &[], &[])),
@@ -380,11 +400,11 @@ fn start(args: StartArgs) -> Exit {
         Ok(proxy) => proxy,
         Err(message) => return fail_usage(json, "start", &message),
     };
-    let desired = match desired(&args, proxy) {
+    let desired = match desired(&args, proxy.clone()) {
         Ok(desired) => desired,
         Err(message) => return fail_usage(json, "start", &message),
     };
-    if let Privilege::Delegated(exit) = elevate(&args.elevated, "start") {
+    if let Privilege::Delegated(exit) = elevate(&args.elevated, "start", proxy.as_ref()) {
         return exit;
     }
     let layout = Layout::system();
@@ -459,7 +479,7 @@ fn summary(json: bool, command: &str, outcome: &Outcome, extra: Value) -> Exit {
 }
 
 fn stop(args: ElevatedArgs) -> Exit {
-    if let Privilege::Delegated(exit) = elevate(&args, "stop") {
+    if let Privilege::Delegated(exit) = elevate(&args, "stop", None) {
         return exit;
     }
     let layout = Layout::system();
@@ -483,7 +503,7 @@ fn remove_installed_cli(layout: &Layout) {
 
 fn uninstall(args: UninstallArgs) -> Exit {
     let json = args.elevated.json;
-    if let Privilege::Delegated(exit) = elevate(&args.elevated, "uninstall") {
+    if let Privilege::Delegated(exit) = elevate(&args.elevated, "uninstall", None) {
         return exit;
     }
     let layout = Layout::system();
@@ -517,7 +537,7 @@ fn purge_legacy(args: PurgeArgs) -> Exit {
         Some(Err(_)) => return fail_usage(json, "purge-legacy", "--legacy-ca-sha256 must be 64 hexadecimal characters"),
         None => PurgeLegacy::default(),
     };
-    if let Privilege::Delegated(exit) = elevate(&args.elevated, "purge-legacy") {
+    if let Privilege::Delegated(exit) = elevate(&args.elevated, "purge-legacy", None) {
         return exit;
     }
     let layout = Layout::system();
@@ -795,22 +815,53 @@ pub fn endpoint_hosts(command: &str) -> Vec<String> {
 }
 
 fn env_value<'a>(environment: &'a str, names: &[&str]) -> Option<&'a str> {
-    environment.split_whitespace().find_map(|token| {
-        let (name, value) = token.split_once('=')?;
-        (names.contains(&name) && !value.is_empty()).then_some(value)
+    names.iter().find_map(|wanted| {
+        environment.split_whitespace().find_map(|token| {
+            let (name, value) = token.split_once('=')?;
+            (name == *wanted && !value.is_empty()).then_some(value)
+        })
     })
 }
 
+fn no_proxy_matches(entry: &str, host: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "*" {
+        return true;
+    }
+    let entry = entry.to_ascii_lowercase();
+    let (domain, port) = match entry.rsplit_once(':') {
+        Some((domain, port)) if !domain.contains(':') => (domain, Some(port)),
+        _ => (entry.as_str(), None),
+    };
+    if let Some(port) = port
+        && port != "443"
+    {
+        return false;
+    }
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    let domain = domain.strip_prefix('.').unwrap_or(domain);
+    if domain.is_empty() {
+        return false;
+    }
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
 pub fn proxy_bypass(environment: &str, hosts: &ManagedHosts) -> Option<String> {
-    let proxy = env_value(environment, &privilege::PROXY_VARIABLES)?;
+    let proxy = env_value(environment, &["HTTPS_PROXY", "https_proxy"])?;
     let no_proxy = env_value(environment, &["NO_PROXY", "no_proxy"]).unwrap_or("");
     let exempt = |host: &str| {
-        no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
-            let entry = entry.trim_start_matches('*').trim_start_matches('.');
-            entry == "*" || host == entry || host.ends_with(&format!(".{entry}"))
-        }) || no_proxy.trim() == "*"
+        no_proxy
+            .split(',')
+            .any(|entry| no_proxy_matches(entry, host))
     };
-    let bypassing: Vec<String> = hosts.iter().map(|h| h.as_str().to_owned()).filter(|h| !exempt(h)).collect();
+    let bypassing: Vec<String> = hosts
+        .iter()
+        .map(|h| h.as_str().to_owned())
+        .filter(|h| !exempt(h))
+        .collect();
     (!bypassing.is_empty()).then(|| {
         format!(
             "inherits proxy {proxy} without NO_PROXY for {}; it will bypass /etc/hosts (add NO_PROXY={} or launch Antigravity from the Dock)",
@@ -871,8 +922,48 @@ fn chain_check(layout: &Layout, o: &Observation) -> Check {
     }
 }
 
+pub fn evaluate_upstream(summary: &UpstreamSummary, reprobed: bool) -> Check {
+    let attempts: Vec<String> = summary
+        .attempts
+        .iter()
+        .map(|a| {
+            format!(
+                "{} {} {}ms{}",
+                a.route,
+                a.result,
+                a.ms,
+                a.detail.as_ref().map(|d| format!(" ({d})")).unwrap_or_default()
+            )
+        })
+        .collect();
+    let freshness = if reprobed {
+        "re-probed"
+    } else {
+        "last probe; run `sudo agy-local doctor` to re-probe"
+    };
+    let verdict = if summary.route.is_some() && !summary.pac_ignored {
+        Verdict::Ok
+    } else {
+        Verdict::Warn
+    };
+    let mut detail = format!(
+        "{} [{freshness}] attempts: {}",
+        describe_upstream(summary),
+        if attempts.is_empty() {
+            "none".to_owned()
+        } else {
+            attempts.join("; ")
+        }
+    );
+    if summary.pac_ignored {
+        detail.push_str("; PAC auto-proxy is enabled but agy-local does not evaluate PAC scripts (pass --upstream-proxy <URL> if a proxy is required)");
+    }
+    check("upstream", verdict, detail)
+}
+
 fn upstream_check(layout: &Layout, o: &Observation) -> (Check, Option<UpstreamSummary>) {
-    let probed = if privilege::is_root() {
+    let reprobed = privilege::is_root();
+    let probed = if reprobed {
         ControlClient::new(layout.socket.clone()).reprobe().map_err(|e| e.to_string())
     } else {
         o.daemon
@@ -884,15 +975,7 @@ fn upstream_check(layout: &Layout, o: &Observation) -> (Check, Option<UpstreamSu
         Ok(summary) => summary,
         Err(error) => return (check("upstream", Verdict::Skip, format!("daemon not reachable: {error}")), None),
     };
-    let attempts: Vec<String> = summary
-        .attempts
-        .iter()
-        .map(|a| format!("{} {} {}ms{}", a.route, a.result, a.ms, a.detail.as_ref().map(|d| format!(" ({d})")).unwrap_or_default()))
-        .collect();
-    let freshness = if privilege::is_root() { "re-probed" } else { "last probe; run `sudo agy-local doctor` to re-probe" };
-    let verdict = if summary.route.is_some() { Verdict::Ok } else { Verdict::Warn };
-    let detail = format!("{} [{freshness}] attempts: {}", describe_upstream(&summary), if attempts.is_empty() { "none".to_owned() } else { attempts.join("; ") });
-    (check("upstream", verdict, detail), Some(summary))
+    (evaluate_upstream(&summary, reprobed), Some(summary))
 }
 
 fn language_server_check(hosts: &ManagedHosts) -> Check {
@@ -988,6 +1071,18 @@ fn port_check() -> Check {
     }
 }
 
+pub fn doctor_exit(assessment: &Assessment, checks: &[Check]) -> Exit {
+    let healthy = assessment.state == "active"
+        && !checks
+            .iter()
+            .any(|c| matches!(c.verdict, Verdict::Warn | Verdict::Fail));
+    if healthy {
+        Exit::OK
+    } else {
+        Exit::DEGRADED
+    }
+}
+
 fn doctor(args: OutputArgs) -> Exit {
     let layout = Layout::system();
     let observation = observe_readonly(&layout);
@@ -1003,11 +1098,7 @@ fn doctor(args: OutputArgs) -> Exit {
         orphan_check(&layout, &observation),
         port_check(),
     ];
-    let warned = checks.iter().any(|c| matches!(c.verdict, Verdict::Warn | Verdict::Fail));
-    let exit = match assessment.exit() {
-        Exit::OK if warned => Exit::DEGRADED,
-        other => other,
-    };
+    let exit = doctor_exit(&assessment, &checks);
     if args.json {
         let mut value = status_value(&observation, &assessment);
         value["checks"] = serde_json::to_value(&checks).unwrap_or(Value::Null);
@@ -1265,9 +1356,92 @@ mod tests {
         assert!(endpoint_hosts("/usr/bin/true").is_empty());
         let hosts = ManagedHosts::default();
         assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 HOME=/Users/x", &hosts).unwrap().contains("NO_PROXY=daily-cloudcode-pa.googleapis.com"));
+        assert!(proxy_bypass("language_server https_proxy=http://127.0.0.1:7890 HOME=/Users/x", &hosts).is_some());
+        assert!(proxy_bypass("language_server ALL_PROXY=socks5://127.0.0.1:7891 HOME=/Users/x", &hosts).is_none());
+        assert!(proxy_bypass("language_server all_proxy=socks5://127.0.0.1:7891 HOME=/Users/x", &hosts).is_none());
         assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=localhost,.googleapis.com", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=localhost,*", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=*,localhost", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=*.GOOGLEAPIS.COM", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=daily-cloudcode-pa.googleapis.com:443", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=DAILY-CLOUDCODE-PA.GOOGLEAPIS.COM:443", &hosts).is_none());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=daily-cloudcode-pa.googleapis.com:8443", &hosts).is_some());
+        assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=.", &hosts).is_some());
         assert!(proxy_bypass("language_server all_proxy=socks5://127.0.0.1:7891 no_proxy=*", &hosts).is_none());
         assert!(proxy_bypass("language_server HOME=/Users/x", &hosts).is_none());
+    }
+
+    #[test]
+    fn doctor_warns_on_pac_and_exits_degraded_never_not_active() {
+        let pac_ok_route = UpstreamSummary {
+            network: "direct-v4".into(),
+            route: Some("direct".into()),
+            peer: Some("142.250.4.95:443".into()),
+            alpn: Some("h2".into()),
+            pac_ignored: true,
+            probed_at: Some(OffsetDateTime::UNIX_EPOCH),
+            ..UpstreamSummary::default()
+        };
+        let pac_check = evaluate_upstream(&pac_ok_route, true);
+        assert_eq!(pac_check.verdict, Verdict::Warn);
+        assert!(pac_check.detail.contains("--upstream-proxy"), "{}", pac_check.detail);
+
+        let clean_route = UpstreamSummary {
+            pac_ignored: false,
+            ..pac_ok_route
+        };
+        let ok_check = evaluate_upstream(&clean_route, false);
+        assert_eq!(ok_check.verdict, Verdict::Ok);
+        assert!(!ok_check.detail.contains("--upstream-proxy"), "{}", ok_check.detail);
+
+        let active = Assessment {
+            state: "active",
+            issues: Vec::new(),
+        };
+        let not_active = Assessment {
+            state: "not_active",
+            issues: vec!["daemon is not reachable".into()],
+        };
+        let degraded = Assessment {
+            state: "degraded",
+            issues: vec!["drift".into()],
+        };
+        assert_eq!(doctor_exit(&active, std::slice::from_ref(&ok_check)), Exit::OK);
+        assert_eq!(doctor_exit(&active, &[pac_check]), Exit::DEGRADED);
+        assert_eq!(doctor_exit(&degraded, std::slice::from_ref(&ok_check)), Exit::DEGRADED);
+        assert_eq!(doctor_exit(&not_active, &[ok_check]), Exit::DEGRADED);
+        assert_eq!(not_active.exit(), Exit::NOT_ACTIVE);
+    }
+
+    #[test]
+    fn caller_proxy_file_parses_and_unlinks_and_strip_removes_hidden_flags() {
+        let proxy = ProxyUrl::parse("http://alice:Sup3rSecret@127.0.0.1:7890").unwrap();
+        let file = privilege::write_caller_proxy_file(&proxy).unwrap();
+        let path = file.path().to_path_buf();
+        let cli = parse(&["start", "--caller-proxy-file", path.to_str().unwrap()]).unwrap();
+        let Command::Start(args) = cli.command else { panic!() };
+        let parsed = caller_proxy(&args.elevated).unwrap().unwrap();
+        assert_eq!(parsed, proxy);
+        assert!(!path.exists());
+
+        let stripped = strip_caller_proxy_args(
+            &[
+                "start",
+                "--tier",
+                "pro",
+                "--caller-proxy",
+                "http://a:b@127.0.0.1:1",
+                "--caller-proxy-file=/tmp/x",
+                "--caller-proxy-file",
+                "/tmp/y",
+                "--json",
+            ]
+            .map(OsString::from),
+        );
+        assert_eq!(
+            stripped,
+            ["start", "--tier", "pro", "--json"].map(OsString::from).to_vec()
+        );
     }
 
     #[test]

@@ -219,6 +219,15 @@ impl ProxyUrl {
             .map(|(user, pass)| (user.as_str(), pass.as_str()))
     }
 
+    pub fn with_credentials(&self, user: &str, pass: &str) -> Self {
+        Self {
+            scheme: self.scheme,
+            host: self.host.clone(),
+            port: self.port,
+            credentials: Some((user.to_owned(), pass.to_owned())),
+        }
+    }
+
     pub fn ip(&self) -> Option<IpAddr> {
         self.host.parse().ok()
     }
@@ -401,6 +410,119 @@ impl UpstreamPolicy {
             UpstreamPolicy::Proxy { .. } => "proxy",
         }
     }
+
+    pub fn proxy_credentials(&self) -> Option<(&str, &str)> {
+        match self {
+            UpstreamPolicy::Auto {
+                caller_proxy: Some(url),
+            }
+            | UpstreamPolicy::Proxy { url } => url.credentials(),
+            _ => None,
+        }
+    }
+
+    pub fn with_credentials(&self, username: &str, password: &str) -> Self {
+        match self {
+            UpstreamPolicy::Auto {
+                caller_proxy: Some(url),
+            } => UpstreamPolicy::Auto {
+                caller_proxy: Some(url.with_credentials(username, password)),
+            },
+            UpstreamPolicy::Proxy { url } => UpstreamPolicy::Proxy {
+                url: url.with_credentials(username, password),
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyAuthFile {
+    pub schema: u32,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for ProxyAuthFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyAuthFile")
+            .field("schema", &self.schema)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+impl ProxyAuthFile {
+    pub fn new(username: &str, password: &str) -> Self {
+        Self {
+            schema: SCHEMA,
+            username: username.to_owned(),
+            password: password.to_owned(),
+        }
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec_pretty(self).expect("proxy auth serializes");
+        bytes.push(b'\n');
+        bytes
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, StateFileError> {
+        let auth: Self =
+            serde_json::from_slice(bytes).map_err(|e| StateFileError::Malformed(e.to_string()))?;
+        if auth.schema != SCHEMA {
+            return Err(StateFileError::UnsupportedSchema(auth.schema));
+        }
+        if auth.username.is_empty() {
+            return Err(StateFileError::Malformed(
+                "proxy auth username is empty".into(),
+            ));
+        }
+        Ok(auth)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+enum PublicUpstreamPolicy {
+    Auto {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_proxy: Option<String>,
+    },
+    Direct,
+    Proxy {
+        url: String,
+    },
+}
+
+impl From<&UpstreamPolicy> for PublicUpstreamPolicy {
+    fn from(policy: &UpstreamPolicy) -> Self {
+        match policy {
+            UpstreamPolicy::Auto { caller_proxy } => PublicUpstreamPolicy::Auto {
+                caller_proxy: caller_proxy.as_ref().map(ProxyUrl::redacted),
+            },
+            UpstreamPolicy::Direct => PublicUpstreamPolicy::Direct,
+            UpstreamPolicy::Proxy { url } => PublicUpstreamPolicy::Proxy {
+                url: url.redacted(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PublicStateFile<'a> {
+    schema: u32,
+    generation: Generation,
+    tier: Tier,
+    expected_paid_tier_id: &'a str,
+    payload_source: &'a PayloadSource,
+    payload_raw: &'a str,
+    hosts: &'a ManagedHosts,
+    upstream: PublicUpstreamPolicy,
+    tls: &'a TlsRef,
+    #[serde(with = "time::serde::rfc3339")]
+    committed_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,15 +557,42 @@ impl ServingConfig {
     }
 
     pub fn to_json(&self) -> Vec<u8> {
-        let mut bytes = serde_json::to_vec_pretty(self).expect("serving config serializes");
+        let public = PublicStateFile {
+            schema: SCHEMA,
+            generation: self.generation,
+            tier: self.payload.tier(),
+            expected_paid_tier_id: self.payload.expected_paid_tier_id(),
+            payload_source: self.payload.source(),
+            payload_raw: self.payload.body_str(),
+            hosts: &self.hosts,
+            upstream: PublicUpstreamPolicy::from(&self.upstream),
+            tls: &self.tls,
+            committed_at: self.committed_at,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&public).expect("serving config serializes");
         bytes.push(b'\n');
         bytes
+    }
+
+    pub fn proxy_auth_json(&self) -> Option<Vec<u8>> {
+        let (user, pass) = self.upstream.proxy_credentials()?;
+        Some(ProxyAuthFile::new(user, pass).to_json())
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, StateFileError> {
         let file: StateFile =
             serde_json::from_slice(bytes).map_err(|e| StateFileError::Malformed(e.to_string()))?;
         Self::try_from(file)
+    }
+
+    pub fn from_storage(state_bytes: &[u8], auth_bytes: Option<&[u8]>) -> Result<Self, StateFileError> {
+        let mut config = Self::from_json(state_bytes)?;
+        if config.upstream.proxy_credentials().is_some() {
+            let auth_bytes = auth_bytes.ok_or(StateFileError::MissingProxyAuth)?;
+            let auth = ProxyAuthFile::from_json(auth_bytes)?;
+            config.upstream = config.upstream.with_credentials(&auth.username, &auth.password);
+        }
+        Ok(config)
     }
 }
 
@@ -468,6 +617,8 @@ pub enum StateFileError {
     UnsupportedSchema(u32),
     #[error("malformed state file: {0}")]
     Malformed(String),
+    #[error("proxy-auth.json is missing for authenticated upstream proxy")]
+    MissingProxyAuth,
     #[error(transparent)]
     Payload(#[from] PayloadError),
 }
@@ -935,5 +1086,44 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&start).unwrap()).unwrap();
         assert_eq!(roundtrip, start);
         assert!(!from.is_absent());
+    }
+
+    #[test]
+    fn state_json_redacts_proxy_password_and_storage_merges_proxy_auth() {
+        for upstream in [
+            UpstreamPolicy::Proxy {
+                url: ProxyUrl::parse("http://alice:Sup3r%40Secret@127.0.0.1:7890").unwrap(),
+            },
+            UpstreamPolicy::Auto {
+                caller_proxy: Some(
+                    ProxyUrl::parse("socks5h://bob:T0p%2FSecret@127.0.0.1:7891").unwrap(),
+                ),
+            },
+        ] {
+            let mut config = sample_config();
+            config.upstream = upstream;
+            let state_bytes = config.to_json();
+            let state_text = std::str::from_utf8(&state_bytes).unwrap();
+            assert!(!state_text.contains("Sup3r"), "{state_text}");
+            assert!(!state_text.contains("T0p"), "{state_text}");
+            assert!(state_text.contains("***@"), "{state_text}");
+            let public_parsed = ServingConfig::from_json(&state_bytes).unwrap();
+            assert_eq!(public_parsed.generation, config.generation);
+            assert_eq!(
+                ServingConfig::from_storage(&state_bytes, None),
+                Err(StateFileError::MissingProxyAuth)
+            );
+            let auth_bytes = config.proxy_auth_json().unwrap();
+            let auth_debug = format!("{:?}", ProxyAuthFile::from_json(&auth_bytes).unwrap());
+            assert!(!auth_debug.contains("Sup3r") && !auth_debug.contains("T0p"));
+            let merged = ServingConfig::from_storage(&state_bytes, Some(&auth_bytes)).unwrap();
+            assert_eq!(merged, config);
+        }
+
+        let no_auth = sample_config();
+        assert!(no_auth.proxy_auth_json().is_none());
+        let stale_auth = ProxyAuthFile::new("alice", "stale").to_json();
+        let loaded = ServingConfig::from_storage(&no_auth.to_json(), Some(&stale_auth)).unwrap();
+        assert_eq!(loaded, no_auth);
     }
 }

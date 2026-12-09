@@ -23,6 +23,7 @@ impl FileMode {
     pub const PRIVATE: FileMode = FileMode { perm: 0o600, owner: Owner::RootWheel };
     pub const EXECUTABLE: FileMode = FileMode { perm: 0o755, owner: Owner::RootWheel };
     pub const LEAF_KEY: FileMode = FileMode { perm: 0o440, owner: Owner::RootNobody };
+    pub const PROXY_AUTH: FileMode = FileMode { perm: 0o440, owner: Owner::RootNobody };
     pub const DIR: FileMode = FileMode { perm: 0o755, owner: Owner::RootWheel };
     pub const LOG_DIR: FileMode = FileMode { perm: 0o770, owner: Owner::RootNobody };
 }

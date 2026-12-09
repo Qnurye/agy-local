@@ -67,6 +67,10 @@ impl Layout {
         self.state_dir.join("state.json")
     }
 
+    pub fn proxy_auth(&self) -> PathBuf {
+        self.state_dir.join("proxy-auth.json")
+    }
+
     pub fn owned(&self) -> PathBuf {
         self.state_dir.join("owned.json")
     }
@@ -300,6 +304,7 @@ mod tests {
         assert_eq!(layout.helper, Path::new("/Library/PrivilegedHelperTools/dev.agy-local.daemon"));
         assert_eq!(layout.plist, Path::new("/Library/LaunchDaemons/dev.agy-local.daemon.plist"));
         assert_eq!(layout.state(), Path::new("/Library/Application Support/agy-local/state.json"));
+        assert_eq!(layout.proxy_auth(), Path::new("/Library/Application Support/agy-local/proxy-auth.json"));
         assert_eq!(layout.socket, Path::new("/var/run/agy-local.sock"));
         assert_eq!(layout.lock, Path::new("/var/run/agy-local.lock"));
         assert_eq!(layout.hosts, Path::new("/private/etc/hosts"));

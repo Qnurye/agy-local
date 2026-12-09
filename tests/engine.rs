@@ -135,6 +135,11 @@ fn write_state_for(
         committed_at: OffsetDateTime::now_utc(),
     };
     fs::write(layout.state(), config.to_json()).unwrap();
+    if let Some(auth) = config.proxy_auth_json() {
+        fs::write(layout.proxy_auth(), auth).unwrap();
+    } else {
+        let _ = fs::remove_file(layout.proxy_auth());
+    }
 }
 
 struct Agy {
@@ -1497,4 +1502,163 @@ async fn pac_flag_propagates_to_upstream_summary_over_ipc() {
         assert_eq!(json["pac_ignored"], true);
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_merges_proxy_auth_json_while_state_json_stays_redacted() {
+    within(async {
+        let google = google().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let auth_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let auth_task = auth_headers.clone();
+        let google_addr = google.addr;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else { continue };
+                let auth_task = auth_task.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if client.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let auth = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Proxy-Authorization: "))
+                        .map(|s| s.trim().to_owned());
+                    if let Some(value) = auth {
+                        auth_task.lock().unwrap().push(value);
+                        let Ok(mut server) = TcpStream::connect(google_addr).await else { return };
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    } else {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let agy = AgyBuilder::new(verifier(&[&google.pki]))
+            .policy(move |_| UpstreamPolicy::Proxy {
+                url: ProxyUrl::parse(&format!("http://alice:Sup3r%40Secret@{proxy_addr}")).unwrap(),
+            })
+            .start()
+            .await;
+
+        let state_text = fs::read_to_string(agy.layout.state()).unwrap();
+        assert!(!state_text.contains("Sup3r"), "{state_text}");
+        assert!(state_text.contains("alice:***@"), "{state_text}");
+        assert!(agy.layout.proxy_auth().exists());
+
+        let response = agy.client(false).get("/echo", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = auth_headers.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|h| h == "Basic YWxpY2U6U3VwM3JAU2VjcmV0"), "{seen:?}");
+    })
+    .await;
+}
+
+#[test]
+fn build_release_otool_gate_validates_all_universal2_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    fs::create_dir_all(&dist).unwrap();
+    let main_c = dir.path().join("main.c");
+    fs::write(&main_c, b"int main(void) { return 0; }\n").unwrap();
+    let arm64 = dir.path().join("arm64");
+    let x86_64 = dir.path().join("x86_64");
+    let universal = dist.join("agy-local");
+    for (arch, out) in [("arm64", &arm64), ("x86_64", &x86_64)] {
+        let status = std::process::Command::new("/usr/bin/cc")
+            .args(["-arch", arch])
+            .arg(&main_c)
+            .arg("-o")
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let lipo = std::process::Command::new("/usr/bin/lipo")
+        .args(["-create", "-output"])
+        .arg(&universal)
+        .args([&arm64, &x86_64])
+        .status()
+        .unwrap();
+    assert!(lipo.success());
+
+    let script = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/build-release.sh")).unwrap();
+    let gate_lines: Vec<&str> = script
+        .lines()
+        .skip_while(|line| !line.starts_with("archs=$("))
+        .take_while(|line| !line.starts_with("if [ -n \"$SIGN_IDENTITY\""))
+        .collect();
+    let gate_script = format!("set -eu\nDIST={:?}\n{}\n", dist.to_str().unwrap(), gate_lines.join("\n"));
+    let ok = std::process::Command::new("/bin/sh")
+        .args(["-c", &gate_script])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "valid universal2 failed gate: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let lib_c = dir.path().join("foo.c");
+    fs::write(&lib_c, b"int foo(void) { return 42; }\n").unwrap();
+    let caller_c = dir.path().join("caller.c");
+    fs::write(&caller_c, b"int foo(void); int main(void) { return foo() - 42; }\n").unwrap();
+    let dylib = dir.path().join("libfoo.dylib");
+    let bad_arm64 = dir.path().join("bad-arm64");
+    assert!(
+        std::process::Command::new("/usr/bin/cc")
+            .args(["-arch", "arm64", "-dynamiclib", "-install_name"])
+            .arg(&dylib)
+            .arg(&lib_c)
+            .arg("-o")
+            .arg(&dylib)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/cc")
+            .args(["-arch", "arm64"])
+            .arg(&caller_c)
+            .arg(&dylib)
+            .arg("-o")
+            .arg(&bad_arm64)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/lipo")
+            .args(["-create", "-output"])
+            .arg(&universal)
+            .args([&bad_arm64, &x86_64])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bad = std::process::Command::new("/bin/sh")
+        .args(["-c", &gate_script])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "universal2 linking custom dylib must fail gate");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unexpected dynamic library"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }

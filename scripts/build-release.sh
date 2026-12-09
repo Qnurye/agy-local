@@ -35,11 +35,14 @@ mkdir -p "$DIST"
 archs=$(/usr/bin/lipo -archs "$DIST/agy-local")
 [ "$archs" = "x86_64 arm64" ] || { echo "unexpected architectures: $archs" >&2; exit 1; }
 
-/usr/bin/otool -L "$DIST/agy-local" | tail -n +2 | while read -r library _; do
-	case $library in
-		/usr/lib/libSystem.B.dylib | /usr/lib/libiconv.2.dylib | /System/Library/Frameworks/*) ;;
-		*) echo "unexpected dynamic library: $library" >&2; exit 1 ;;
-	esac
+for arch in $archs; do
+	libs=$(/usr/bin/otool -arch "$arch" -L "$DIST/agy-local")
+	printf '%s\n' "$libs" | tail -n +2 | while read -r library _; do
+		case $library in
+			/usr/lib/libSystem.B.dylib | /usr/lib/libiconv.2.dylib | /System/Library/Frameworks/*) ;;
+			*) echo "unexpected dynamic library ($arch): $library" >&2; exit 1 ;;
+		esac
+	done
 done
 
 if [ -n "$SIGN_IDENTITY" ]; then

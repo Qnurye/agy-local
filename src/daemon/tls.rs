@@ -57,7 +57,18 @@ pub fn server_config(leaf_pem: &[u8], key_pem: &[u8]) -> Result<(Arc<ServerConfi
 
 pub fn load_live(layout: &Layout, expected: Option<Generation>) -> Result<Live, LoadError> {
     let bytes = fs::read(layout.state()).map_err(|e| LoadError::State(format!("{}: {e}", layout.state().display())))?;
-    let config = ServingConfig::from_json(&bytes).map_err(|e| LoadError::State(e.to_string()))?;
+    let auth_bytes = match fs::read(layout.proxy_auth()) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(LoadError::State(format!(
+                "{}: {error}",
+                layout.proxy_auth().display()
+            )));
+        }
+    };
+    let config = ServingConfig::from_storage(&bytes, auth_bytes.as_deref())
+        .map_err(|e| LoadError::State(e.to_string()))?;
     if let Some(expected) = expected
         && config.generation != expected
     {

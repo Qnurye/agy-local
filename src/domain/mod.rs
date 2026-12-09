@@ -10,9 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 pub use config::{
-    CaId, CaState, Desired, Generation, OwnedCa, OwnedLedger, Policy, ProxyScheme, ProxyUrl,
-    ProxyUrlError, PurgeLegacy, ServingConfig, Snapshot, StateFile, StateFileError, Target,
-    TlsRef, TxnCommand, TxnFile, TxnGoal, UpstreamPolicy,
+    CaId, CaState, Desired, Generation, OwnedCa, OwnedLedger, Policy, ProxyAuthFile, ProxyScheme,
+    ProxyUrl, ProxyUrlError, PurgeLegacy, ServingConfig, Snapshot, StateFile, StateFileError,
+    Target, TlsRef, TxnCommand, TxnFile, TxnGoal, UpstreamPolicy,
 };
 pub use host::{Hostname, HostnameError, ManagedHosts};
 pub use hosts::{HostsDocument, HostsError, HostsLine, HostsView};

@@ -250,7 +250,8 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
         }
     };
 
-    let unchanged = reusable.is_some() && committed.is_some_and(|c| c.serves(desired));
+    let auth_matches = o.proxy_auth_present == desired.upstream.proxy_credentials().is_some();
+    let unchanged = reusable.is_some() && auth_matches && committed.is_some_and(|c| c.serves(desired));
     let generation = match committed {
         Some(c) if unchanged => c.generation,
         _ => next_generation(o),
@@ -350,7 +351,8 @@ pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
         None => None,
     };
     if let Some(old) = &snapshot.committed
-        && o.committed.as_ref() != Some(old)
+        && (o.committed.as_ref() != Some(old)
+            || o.proxy_auth_present != old.upstream.proxy_credentials().is_some())
     {
         steps.push(Step::RestoreCommitted(Box::new(old.clone())));
     }

@@ -4,8 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use agy_local::cli::{Exit, exit_for, exit_for_outcome};
 use agy_local::domain::{
-    CaState, Hostname, ManagedHosts, OwnedCa, OwnedLedger, Payload, PurgeLegacy, Target, Tier,
-    TxnCommand,
+    CaState, Generation, Hostname, ManagedHosts, OwnedCa, OwnedLedger, Payload, ProxyUrl,
+    PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
 };
 use agy_local::reconcile::{EngineError, FailureKind, PlanError, observe, plan};
 use agy_local::system::FileMode;
@@ -674,4 +674,66 @@ fn incomplete_managed_block_is_rewritten_by_start() {
     assert!(names.contains(&"write-hosts"), "{names:?}");
     world.start(Tier::Ultra);
     assert!(world.hosts_text().contains("::1\tdaily-cloudcode-pa.googleapis.com\n"));
+}
+
+#[test]
+fn proxy_credentials_stay_out_of_public_state_json_and_clean_up_on_remove_or_uninstall() {
+    let world = legacy_world();
+    let mut with_auth = desired(Tier::Ultra);
+    with_auth.upstream = UpstreamPolicy::Proxy {
+        url: ProxyUrl::parse("http://alice:Sup3r%40Secret@127.0.0.1:7890").unwrap(),
+    };
+    let first = world.converge(&start_request(with_auth.clone())).unwrap();
+    assert_eq!(first.generation, Some(Generation::new(1)));
+    assert_eq!(world.file_mode(&world.layout.state()), Some(FileMode::PUBLIC));
+    assert_eq!(world.file_mode(&world.layout.proxy_auth()), Some(FileMode::PROXY_AUTH));
+    let state_text = String::from_utf8(world.file(&world.layout.state()).unwrap()).unwrap();
+    assert!(!state_text.contains("Sup3r"), "{state_text}");
+    assert!(state_text.contains("http://alice:***@127.0.0.1:7890"), "{state_text}");
+    assert_eq!(
+        ServingConfig::from_json(state_text.as_bytes()).unwrap().generation,
+        Generation::new(1)
+    );
+    assert_eq!(
+        world.daemon().unwrap().config.upstream.proxy_credentials(),
+        Some(("alice", "Sup3r@Secret"))
+    );
+
+    let repeat = world.converge(&start_request(with_auth.clone())).unwrap();
+    assert_eq!(repeat.generation, Some(Generation::new(1)));
+    assert!(!repeat.report.executed.contains(&"write-committed"));
+
+    let mut rotated = with_auth.clone();
+    rotated.upstream = UpstreamPolicy::Proxy {
+        url: ProxyUrl::parse("http://alice:NewPass2@127.0.0.1:7890").unwrap(),
+    };
+    world.fail("curl-real");
+    let (step, _, residue) = failed(world.converge(&start_request(rotated.clone())));
+    assert_eq!(step, "verify");
+    assert!(residue.is_empty(), "{residue:?}");
+    assert_eq!(
+        world.daemon().unwrap().config.upstream.proxy_credentials(),
+        Some(("alice", "Sup3r@Secret"))
+    );
+    assert_eq!(world.file_mode(&world.layout.proxy_auth()), Some(FileMode::PROXY_AUTH));
+
+    let rotated_ok = world.converge(&start_request(rotated)).unwrap();
+    assert_eq!(rotated_ok.generation, Some(Generation::new(2)));
+    assert_eq!(
+        world.daemon().unwrap().config.upstream.proxy_credentials(),
+        Some(("alice", "NewPass2"))
+    );
+
+    let mut plain_proxy = desired(Tier::Ultra);
+    plain_proxy.upstream = UpstreamPolicy::Proxy {
+        url: ProxyUrl::parse("http://127.0.0.1:7890").unwrap(),
+    };
+    let cleared = world.converge(&start_request(plain_proxy)).unwrap();
+    assert_eq!(cleared.generation, Some(Generation::new(3)));
+    assert!(world.file(&world.layout.proxy_auth()).is_none());
+
+    world.converge(&start_request(with_auth)).unwrap();
+    assert!(world.file(&world.layout.proxy_auth()).is_some());
+    world.converge(&request(TxnCommand::Uninstall, Target::Absent)).unwrap();
+    assert!(world.file(&world.layout.proxy_auth()).is_none());
 }

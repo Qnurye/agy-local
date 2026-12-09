@@ -31,6 +31,7 @@ pub struct Observed {
     pub job_loaded: bool,
     pub daemon: Option<DaemonStatus>,
     pub state_file_present: bool,
+    pub proxy_auth_present: bool,
     pub committed: Option<ServingConfig>,
     pub ledger: OwnedLedger,
     pub keychain: BTreeSet<Digest>,
@@ -62,9 +63,10 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
     let job_loaded = m.launchd.is_loaded();
     let daemon = if job_loaded { m.daemon.status().ok() } else { None };
     let state_bytes = files.read(&layout.state())?;
+    let auth_bytes = files.read(&layout.proxy_auth())?;
     let committed = state_bytes
         .as_deref()
-        .and_then(|bytes| ServingConfig::from_json(bytes).ok());
+        .and_then(|bytes| ServingConfig::from_storage(bytes, auth_bytes.as_deref()).ok());
     let ledger = files
         .read(&layout.owned())?
         .and_then(|bytes| serde_json::from_slice::<OwnedLedger>(&bytes).ok())
@@ -116,7 +118,8 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
         plist_present: plist.is_some(),
         job_loaded,
         daemon,
-        state_file_present: state_bytes.is_some(),
+        state_file_present: state_bytes.is_some() || auth_bytes.is_some(),
+        proxy_auth_present: auth_bytes.is_some(),
         committed,
         ledger,
         keychain,
