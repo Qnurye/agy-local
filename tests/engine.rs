@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use agy_local::daemon::upstream::UpstreamSetup;
 use agy_local::daemon::upstream::connect::Reason;
 use agy_local::daemon::upstream::crypto_provider;
-use agy_local::daemon::upstream::netconf::{NetSnapshot, NetSource, ProxySetting, StaticNet};
+use agy_local::daemon::upstream::netconf::{NetSnapshot, NetSource, StaticNet, SystemProxy};
 use agy_local::daemon::upstream::resolve::{BoxFuture, DnsLookup, Record, ResolveError, StaticLookup};
 use agy_local::daemon::{BoxError, Daemon, DaemonOptions};
 use agy_local::domain::{CaId, Generation, Hostname, ManagedHosts, Payload, ProxyUrl, ServingConfig, Tier, UpstreamPolicy};
@@ -1322,7 +1322,7 @@ async fn trailing_dot_host_canonicalizes_for_passthrough_and_rejects_multiple_do
 }
 
 struct SplitDnsNet {
-    https_proxy: Option<ProxySetting>,
+    system_proxies: Vec<SystemProxy>,
     exceptions: Vec<String>,
     per_host_dns: HashMap<String, Vec<IpAddr>>,
 }
@@ -1331,7 +1331,7 @@ impl NetSource for SplitDnsNet {
     fn snapshot(&self, host: &str) -> NetSnapshot {
         NetSnapshot {
             dns_servers: self.per_host_dns.get(host).cloned().unwrap_or_default(),
-            https_proxy: self.https_proxy.clone(),
+            system_proxies: self.system_proxies.clone(),
             exceptions: self.exceptions.clone(),
             ipv4: true,
             local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
@@ -1367,7 +1367,7 @@ impl DnsLookup for RecordingDns {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multi_host_evaluates_exceptions_and_split_dns_per_target_host() {
+async fn multi_host_routes_excepted_hosts_through_system_proxy_and_splits_dns_per_host() {
     within(async {
         let managed = ManagedHosts::new(vec![
             Hostname::parse("first.example.com").unwrap(),
@@ -1391,11 +1391,11 @@ async fn multi_host_evaluates_exceptions_and_split_dns_per_target_host() {
         per_host_dns.insert(HOST.to_owned(), vec![dns_server_b]);
 
         let net = Arc::new(SplitDnsNet {
-            https_proxy: Some(ProxySetting {
-                host: proxy.addr.ip().to_string(),
-                port: proxy.addr.port(),
-            }),
-            exceptions: vec!["*.example.com".into()],
+            system_proxies: vec![SystemProxy {
+                url: ProxyUrl::parse(&format!("http://{}", proxy.addr)).unwrap(),
+                scope: Some("utun4".into()),
+            }],
+            exceptions: vec!["*.example.com".into(), HOST.into()],
             per_host_dns,
         });
         let dns = Arc::new(RecordingDns {
@@ -1412,27 +1412,16 @@ async fn multi_host_evaluates_exceptions_and_split_dns_per_target_host() {
             .await;
 
         let h1 = agy.client(false);
-        let secondary = h1
-            .send(h1.request(Method::GET, HOST, "/echo", &[], ""))
-            .await;
-        assert_eq!(secondary.status(), StatusCode::OK);
-        assert_eq!(marker(secondary.headers()), "passthrough; route=proxy-domain");
-
-        let primary = h1
-            .send(h1.request(Method::GET, "first.example.com", "/echo", &[], ""))
-            .await;
-        assert_eq!(primary.status(), StatusCode::BAD_GATEWAY);
-
+        for host in [HOST, "first.example.com"] {
+            let response = h1.send(h1.request(Method::GET, host, "/echo", &[], "")).await;
+            assert_eq!(response.status(), StatusCode::OK, "{host}");
+            assert_eq!(marker(response.headers()), "passthrough; route=proxy-domain", "{host}");
+        }
+        let targets = proxy.targets.lock().unwrap().clone();
+        assert!(targets.contains(&format!("{HOST}:443")), "{targets:?}");
+        assert!(targets.contains(&"first.example.com:443".to_owned()), "{targets:?}");
         let seen = dns_seen.lock().unwrap().clone();
-        assert!(
-            seen.iter()
-                .any(|(host, servers)| host == "first.example.com" && servers == &vec![dns_server_a]),
-            "primary host should query its own split-DNS server: {seen:?}"
-        );
-        assert!(
-            !seen.iter().any(|(host, _)| host == HOST),
-            "secondary host should route via proxy without falling back to DNS: {seen:?}"
-        );
+        assert!(seen.is_empty(), "excepted hosts must reach the system proxy before any direct DNS: {seen:?}");
 
         let direct_dns_seen: DnsQueries = Arc::new(Mutex::new(Vec::new()));
         let mut per_host_dns = HashMap::new();
@@ -1448,7 +1437,7 @@ async fn multi_host_evaluates_exceptions_and_split_dns_per_target_host() {
             )
             .policy(|_| UpstreamPolicy::Direct)
             .net(Arc::new(SplitDnsNet {
-                https_proxy: None,
+                system_proxies: Vec::new(),
                 exceptions: Vec::new(),
                 per_host_dns,
             }))

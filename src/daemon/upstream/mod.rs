@@ -266,7 +266,7 @@ impl Upstream {
         let net = Arc::new(self.snapshot_for(host).await);
         let mut attempts = Vec::new();
         let mut chosen = None;
-        for route in candidates(&goal.policy, &net, host) {
+        for route in candidates(&goal.policy, &net) {
             let (attempt, outcome) = probe_route(&self.dialer, &route, &net, host, &self.instance).await;
             tracing::info!(host, route = %route.describe(), result = %attempt.result, ms = attempt.ms, "route probe");
             attempts.push(attempt);

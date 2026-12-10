@@ -170,12 +170,7 @@ impl Route {
     }
 }
 
-fn system_proxy(scheme: ProxyScheme, host: &str, port: u16) -> Option<ProxyUrl> {
-    let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
-    ProxyUrl::parse(&format!("{}://{host}:{port}", scheme.as_str())).ok()
-}
-
-pub fn candidates(policy: &UpstreamPolicy, net: &NetSnapshot, host: &str) -> Vec<Route> {
+pub fn candidates(policy: &UpstreamPolicy, net: &NetSnapshot) -> Vec<Route> {
     let mut proxies: Vec<ProxyUrl> = Vec::new();
     let direct = match policy {
         UpstreamPolicy::Proxy { url } => {
@@ -184,18 +179,7 @@ pub fn candidates(policy: &UpstreamPolicy, net: &NetSnapshot, host: &str) -> Vec
         }
         UpstreamPolicy::Direct => true,
         UpstreamPolicy::Auto { caller_proxy } => {
-            if !net.excluded(host) {
-                proxies.extend(
-                    net.https_proxy
-                        .as_ref()
-                        .and_then(|p| system_proxy(ProxyScheme::Http, &p.host, p.port)),
-                );
-                proxies.extend(
-                    net.socks_proxy
-                        .as_ref()
-                        .and_then(|p| system_proxy(ProxyScheme::Socks5, &p.host, p.port)),
-                );
-            }
+            proxies.extend(net.system_proxies.iter().map(|proxy| proxy.url.clone()));
             proxies.extend(caller_proxy.clone());
             true
         }
@@ -750,32 +734,38 @@ impl tower_service::Service<Uri> for Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::upstream::netconf::ProxySetting;
+    use crate::daemon::upstream::netconf::SystemProxy;
     use tokio::net::TcpListener;
 
     fn kinds(routes: &[Route]) -> Vec<String> {
         routes.iter().map(Route::describe).collect()
     }
 
+    fn proxy(url: &str, scope: Option<&str>) -> SystemProxy {
+        SystemProxy {
+            url: ProxyUrl::parse(url).unwrap(),
+            scope: scope.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn auto_policy_orders_system_then_caller_then_direct() {
         let net = NetSnapshot {
-            https_proxy: Some(ProxySetting {
-                host: "127.0.0.1".into(),
-                port: 7890,
-            }),
-            socks_proxy: Some(ProxySetting {
-                host: "127.0.0.1".into(),
-                port: 7891,
-            }),
+            system_proxies: vec![
+                proxy("http://127.0.0.1:1082", Some("utun4")),
+                proxy("http://127.0.0.1:7890", None),
+                proxy("socks5://127.0.0.1:7891", None),
+            ],
             ..NetSnapshot::default()
         };
         let policy = UpstreamPolicy::Auto {
             caller_proxy: Some(ProxyUrl::parse("http://127.0.0.1:7890").unwrap()),
         };
         assert_eq!(
-            kinds(&candidates(&policy, &net, "daily-cloudcode-pa.googleapis.com")),
+            kinds(&candidates(&policy, &net)),
             [
+                "proxy-domain via http://127.0.0.1:1082",
+                "proxy-ip via http://127.0.0.1:1082",
                 "proxy-domain via http://127.0.0.1:7890",
                 "proxy-ip via http://127.0.0.1:7890",
                 "proxy-domain via socks5://127.0.0.1:7891",
@@ -787,30 +777,28 @@ mod tests {
     }
 
     #[test]
-    fn exceptions_skip_system_proxies_and_explicit_proxy_never_falls_back() {
+    fn excepted_host_still_routes_through_system_proxy_before_direct() {
         let net = NetSnapshot {
-            https_proxy: Some(ProxySetting {
-                host: "::1".into(),
-                port: 8080,
-            }),
-            exceptions: vec!["*.googleapis.com".into()],
+            system_proxies: vec![proxy("http://[::1]:8080", None)],
+            exceptions: vec!["*.local".into(), "daily-cloudcode-pa.googleapis.com".into()],
             ..NetSnapshot::default()
         };
+        assert!(net.excluded("daily-cloudcode-pa.googleapis.com"));
         let auto = UpstreamPolicy::Auto { caller_proxy: None };
-        assert_eq!(kinds(&candidates(&auto, &net, "daily-cloudcode-pa.googleapis.com")), ["direct", "direct-doh"]);
         assert_eq!(
-            kinds(&candidates(&auto, &net, "example.org")),
+            kinds(&candidates(&auto, &net)),
             ["proxy-domain via http://[::1]:8080", "proxy-ip via http://[::1]:8080", "direct", "direct-doh"]
         );
         let explicit = UpstreamPolicy::Proxy {
             url: ProxyUrl::parse("socks5h://u:p@proxy.example:1080").unwrap(),
         };
         assert_eq!(
-            kinds(&candidates(&explicit, &net, "daily-cloudcode-pa.googleapis.com")),
+            kinds(&candidates(&explicit, &net)),
             ["proxy-domain via socks5h://u:***@proxy.example:1080", "proxy-ip via socks5h://u:***@proxy.example:1080"]
         );
+        assert_eq!(kinds(&candidates(&UpstreamPolicy::Direct, &net)), ["direct", "direct-doh"]);
         assert_eq!(
-            kinds(&candidates(&UpstreamPolicy::Direct, &net, "x.example")),
+            kinds(&candidates(&auto, &NetSnapshot::default())),
             ["direct", "direct-doh"]
         );
     }

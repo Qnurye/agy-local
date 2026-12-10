@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, RecordType};
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts, ServerOrderingStrategy,
+};
 use hickory_resolver::name_server::TokioConnectionProvider;
 
 pub const MAX_TTL: Duration = Duration::from_secs(60);
@@ -144,6 +146,7 @@ impl DnsLookup for HickoryLookup {
             options.timeout = DNS_TIMEOUT;
             options.attempts = 1;
             options.cache_size = 0;
+            options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
             let resolver = Resolver::builder_with_config(config, TokioConnectionProvider::default())
                 .with_options(options)
                 .build();
