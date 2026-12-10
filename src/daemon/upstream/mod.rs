@@ -32,6 +32,8 @@ pub const FAILURE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 pub const NEGATIVE_ROUTE_TTL: Duration = Duration::from_secs(10);
 pub const NET_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const POOL_IDLE: Duration = Duration::from_secs(90);
+pub const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+pub const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[allow(deprecated)]
 pub fn crypto_provider() -> Arc<CryptoProvider> {
@@ -291,6 +293,10 @@ impl Upstream {
             let client = Client::builder(TokioExecutor::new())
                 .pool_idle_timeout(POOL_IDLE)
                 .pool_timer(TokioTimer::new())
+                .timer(TokioTimer::new())
+                .http2_keep_alive_interval(H2_KEEPALIVE_INTERVAL)
+                .http2_keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
+                .http2_keep_alive_while_idle(true)
                 .build(connector);
             Arc::new(Selected { route, client })
         });
