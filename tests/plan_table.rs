@@ -30,7 +30,7 @@ fn failed(result: Result<agy_local::reconcile::Outcome, EngineError>) -> (String
     }
 }
 
-const COLD_START: [&str; 15] = [
+const COLD_START: [&str; 17] = [
     "preflight-ports",
     "ensure-dirs",
     "install-helper",
@@ -43,6 +43,8 @@ const COLD_START: [&str; 15] = [
     "wait-healthy",
     "probe-loopback",
     "write-hosts",
+    "install-env-agent",
+    "sync-session-env",
     "flush-dns",
     "await-dns",
     "verify",
@@ -262,12 +264,22 @@ fn stop_is_dormant_and_restart_needs_no_new_trust() {
     let target = Target::Dormant;
     assert_eq!(
         planned(&world, &target),
-        ["write-hosts", "flush-dns", "bootout", "remove-plist", "remove-helper-prev"]
+        [
+            "write-hosts",
+            "flush-dns",
+            "remove-env-agent",
+            "sync-session-env",
+            "bootout",
+            "remove-plist",
+            "remove-helper-prev"
+        ]
     );
     world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
     assert_eq!(world.hosts_text(), format!("{original_hosts}10.0.0.1 keep.local\n"));
     assert!(!world.state().loaded);
     assert!(world.file(&world.layout.plist).is_none());
+    assert!(world.file(&world.layout.env_agent).is_none());
+    assert!(world.state().session.is_empty());
     assert!(world.file(&world.layout.helper).is_some());
     assert!(world.committed().is_some());
     assert_eq!(world.ledger().cas.len(), 1);
@@ -278,6 +290,8 @@ fn stop_is_dormant_and_restart_needs_no_new_trust() {
     assert_eq!(outcome.generation, Some(committed.generation));
     assert!(!outcome.report.executed.contains(&"issue-pki"));
     assert!(outcome.report.executed.contains(&"bootstrap"));
+    assert!(outcome.report.executed.contains(&"sync-session-env"));
+    assert_eq!(world.session("NO_PROXY"), "daily-cloudcode-pa.googleapis.com");
 }
 
 #[test]
@@ -597,6 +611,7 @@ fn intent_only_ledger_entries_are_never_reused() {
             recorded_at: now(),
         }],
         proxy_bypass: Vec::new(),
+        no_proxy: Vec::new(),
     };
     world.put_file(&world.layout.owned(), &serde_json::to_vec_pretty(&ledger).unwrap(), FileMode::PRIVATE);
     let names = planned(&world, &Target::Active(Box::new(desired(Tier::Pro))));

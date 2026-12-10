@@ -25,6 +25,7 @@ pub fn is_tunnel(interface: &str) -> bool {
 pub struct SystemProxy {
     pub url: ProxyUrl,
     pub scope: Option<String>,
+    pub exceptions: Vec<String>,
 }
 
 impl SystemProxy {
@@ -34,12 +35,34 @@ impl SystemProxy {
             None => self.url.redacted(),
         }
     }
+
+    pub fn bypasses(&self, host: &str) -> bool {
+        self.exceptions.iter().any(|pattern| exception_matches(pattern, host))
+    }
+}
+
+pub fn exception_matches(pattern: &str, host: &str) -> bool {
+    let host = host.trim();
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let pattern = pattern.trim().to_ascii_lowercase();
+    if pattern.is_empty() {
+        false
+    } else if pattern == "*" {
+        true
+    } else if let Some(suffix) = pattern.strip_prefix("*.") {
+        host.ends_with(&format!(".{suffix}"))
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
+        host.ends_with(suffix)
+    } else if let Some(suffix) = pattern.strip_prefix('.') {
+        host.ends_with(&format!(".{suffix}"))
+    } else {
+        host == pattern
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub proxies: Vec<SystemProxy>,
-    pub exceptions: Vec<String>,
     pub pac: bool,
 }
 
@@ -47,7 +70,6 @@ pub struct ProxyConfig {
 pub struct NetSnapshot {
     pub dns_servers: Vec<IpAddr>,
     pub system_proxies: Vec<SystemProxy>,
-    pub exceptions: Vec<String>,
     pub pac: bool,
     pub ipv4: bool,
     pub ipv6: bool,
@@ -57,27 +79,6 @@ pub struct NetSnapshot {
 impl NetSnapshot {
     pub fn fingerprint(&self) -> Digest {
         Digest::of(&serde_json::to_vec(self).expect("snapshot serializes"))
-    }
-
-    pub fn excluded(&self, host: &str) -> bool {
-        let host = host.trim();
-        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-        self.exceptions.iter().any(|pattern| {
-            let pattern = pattern.trim().to_ascii_lowercase();
-            if pattern.is_empty() {
-                false
-            } else if pattern == "*" {
-                true
-            } else if let Some(suffix) = pattern.strip_prefix("*.") {
-                host.ends_with(&format!(".{suffix}"))
-            } else if let Some(suffix) = pattern.strip_prefix('*') {
-                host.ends_with(suffix)
-            } else if let Some(suffix) = pattern.strip_prefix('.') {
-                host.ends_with(&format!(".{suffix}"))
-            } else {
-                host == pattern
-            }
-        })
     }
 }
 
@@ -131,6 +132,7 @@ pub fn parse_proxies(bytes: &[u8]) -> ProxyConfig {
         .chain(physical.map(|(name, layer)| (Some(*name), *layer)));
     let mut config = ProxyConfig::default();
     for (scope, layer) in layers {
+        let exceptions: Vec<String> = layer_strings(layer, "ExceptionsList").map(str::to_owned).collect();
         for (prefix, scheme) in PROXY_KINDS {
             if let Some(url) = layer_proxy(layer, prefix, scheme)
                 && !config.proxies.iter().any(|known| known.url == url)
@@ -138,12 +140,8 @@ pub fn parse_proxies(bytes: &[u8]) -> ProxyConfig {
                 config.proxies.push(SystemProxy {
                     url,
                     scope: scope.map(str::to_owned),
+                    exceptions: exceptions.clone(),
                 });
-            }
-        }
-        for exception in layer_strings(layer, "ExceptionsList") {
-            if !config.exceptions.iter().any(|known| known == exception) {
-                config.exceptions.push(exception.to_owned());
             }
         }
         config.pac |= integer(layer, "ProxyAutoConfigEnable") == Some(1);
@@ -336,7 +334,6 @@ impl NetSource for SystemNet {
         NetSnapshot {
             dns_servers: dns_servers(&scutil, host, &global_dns),
             system_proxies: proxies.proxies,
-            exceptions: proxies.exceptions,
             pac: proxies.pac,
             ipv4: store.get("State:/Network/Global/IPv4").is_some(),
             ipv6: store.get("State:/Network/Global/IPv6").is_some(),
@@ -365,6 +362,18 @@ mod tests {
 
     fn described(config: &ProxyConfig) -> Vec<String> {
         config.proxies.iter().map(SystemProxy::describe).collect()
+    }
+
+    fn scoped_exceptions(config: &ProxyConfig) -> Vec<(String, Vec<String>)> {
+        config
+            .proxies
+            .iter()
+            .map(|proxy| (proxy.describe(), proxy.exceptions.clone()))
+            .collect()
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
     }
 
     fn plist(body: &str) -> Vec<u8> {
@@ -408,8 +417,53 @@ mod tests {
             described(&config),
             ["http://127.0.0.1:1082 (utun4)", "socks5://127.0.0.1:1083 (utun4)"]
         );
-        assert_eq!(config.exceptions, ["captive.apple.com", "*.local", "169.254/16"]);
+        assert_eq!(
+            scoped_exceptions(&config),
+            [
+                ("http://127.0.0.1:1082 (utun4)".to_owned(), strings(&["captive.apple.com", "*.local"])),
+                ("socks5://127.0.0.1:1083 (utun4)".to_owned(), strings(&["captive.apple.com", "*.local"])),
+            ]
+        );
         assert!(!config.pac);
+    }
+
+    #[test]
+    fn wifi_exceptions_are_never_credited_to_a_scoped_tunnel_proxy() {
+        let host = "daily-cloudcode-pa.googleapis.com";
+        let wifi_list = ["*.local", "169.254/16", host];
+        let tunnel = format!(
+            "{}{}{}",
+            exceptions(&["captive.apple.com"]),
+            proxy_keys("HTTPS", "127.0.0.1", 1082),
+            proxy_keys("HTTP", "127.0.0.1", 1082),
+        );
+        let wifi = format!("{}{}", exceptions(&wifi_list), proxy_keys("HTTPS", "127.0.0.1", 7890));
+        let body = format!(
+            "{}{}<key>__SCOPED__</key><dict><key>en0</key><dict>{wifi}</dict><key>utun10</key><dict>{tunnel}</dict></dict>",
+            exceptions(&wifi_list),
+            proxy_keys("HTTPS", "127.0.0.1", 7890),
+        );
+        let config = parse_proxies(&plist(&body));
+        assert_eq!(described(&config), ["http://127.0.0.1:1082 (utun10)", "http://127.0.0.1:7890"]);
+        let tunnel_proxy = &config.proxies[0];
+        assert_eq!(tunnel_proxy.exceptions, ["captive.apple.com"]);
+        assert!(!tunnel_proxy.bypasses(host));
+        let global_proxy = &config.proxies[1];
+        assert_eq!(global_proxy.exceptions, wifi_list);
+        assert!(global_proxy.bypasses(host));
+    }
+
+    #[test]
+    fn scoped_layer_without_an_exceptions_list_bypasses_nothing() {
+        let body = format!(
+            "{}<key>__SCOPED__</key><dict><key>utun7</key><dict>{}</dict></dict>",
+            exceptions(&["*"]),
+            proxy_keys("SOCKS", "127.0.0.1", 6153),
+        );
+        let config = parse_proxies(&plist(&body));
+        assert_eq!(described(&config), ["socks5://127.0.0.1:6153 (utun7)"]);
+        assert!(config.proxies[0].exceptions.is_empty());
+        assert!(!config.proxies[0].bypasses("daily-cloudcode-pa.googleapis.com"));
     }
 
     #[test]
@@ -424,8 +478,7 @@ mod tests {
         let body = format!("{layer}<key>__SCOPED__</key><dict><key>en0</key><dict>{layer}</dict></dict>");
         let config = parse_proxies(&plist(&body));
         assert_eq!(described(&config), ["http://127.0.0.1:7890", "socks5://127.0.0.1:7890"]);
-        assert_eq!(config.exceptions.len(), 4);
-        assert!(config.proxies.iter().all(|p| p.scope.is_none()));
+        assert!(config.proxies.iter().all(|p| p.scope.is_none() && p.exceptions.len() == 4));
     }
 
     #[test]
@@ -512,7 +565,8 @@ mod tests {
         let bytes = property_list_bytes(top.as_CFTypeRef()).unwrap();
         let config = parse_proxies(&bytes);
         assert_eq!(described(&config), ["http://127.0.0.1:1082 (utun4)", "socks5://127.0.0.1:7891"]);
-        assert_eq!(config.exceptions, ["daily-cloudcode-pa.googleapis.com"]);
+        assert_eq!(config.proxies[0].exceptions, ["daily-cloudcode-pa.googleapis.com"]);
+        assert!(config.proxies[1].exceptions.is_empty());
     }
 
     const SHADOWROCKET_TUN: &str = "DNS configuration\n\nresolver #1\n  nameserver[0] : 198.18.0.2\n  if_index : 24 (utun4)\n  flags    : Request A records\n  reach    : 0x00000003 (Reachable,Transient Connection)\n  order    : 200000\n\nresolver #2\n  nameserver[0] : 192.168.31.1\n  nameserver[1] : 223.5.5.5\n  if_index : 15 (en0)\n  flags    : Request A records\n  reach    : 0x00020002 (Reachable,Directly Reachable Address)\n  order    : 100000\n\nresolver #3\n  domain   : local\n  options  : mdns\n  timeout  : 5\n  flags    : Request A records\n  reach    : 0x00000000 (Not Reachable)\n  order    : 300000\n\nDNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 192.168.31.1\n  nameserver[1] : 223.5.5.5\n  if_index : 15 (en0)\n  flags    : Scoped, Request A records\n  reach    : 0x00020002 (Reachable,Directly Reachable Address)\n\nresolver #2\n  nameserver[0] : 198.18.0.2\n  nameserver[1] : fe80::1%utun4\n  if_index : 24 (utun4)\n  flags    : Scoped, Request A records\n  reach    : 0x00000003 (Reachable,Transient Connection)\n";
@@ -596,36 +650,24 @@ mod tests {
 
     #[test]
     fn exceptions_match_suffix_patterns() {
-        let snapshot = NetSnapshot {
-            exceptions: vec!["*.local".into(), "169.254/16".into(), "*.googleapis.com".into()],
-            ..NetSnapshot::default()
+        let proxy = |patterns: &[&str]| SystemProxy {
+            url: ProxyUrl::parse("http://127.0.0.1:1082").unwrap(),
+            scope: Some("utun10".into()),
+            exceptions: strings(patterns),
         };
-        assert!(snapshot.excluded("daily-cloudcode-pa.googleapis.com"));
-        assert!(!snapshot.excluded("notgoogleapis.com"));
-        assert!(!snapshot.excluded("googleapis.org"));
-        let exact = NetSnapshot {
-            exceptions: vec!["daily-cloudcode-pa.googleapis.com".into()],
-            ..NetSnapshot::default()
-        };
-        assert!(exact.excluded("DAILY-CLOUDCODE-PA.googleapis.com"));
-        let all = NetSnapshot {
-            exceptions: vec!["*".into()],
-            ..NetSnapshot::default()
-        };
-        assert!(all.excluded("daily-cloudcode-pa.googleapis.com"));
-        assert!(all.excluded("example.org"));
-        let glob_suffix = NetSnapshot {
-            exceptions: vec!["*GOOGLEAPIS.COM".into()],
-            ..NetSnapshot::default()
-        };
-        assert!(glob_suffix.excluded("daily-cloudcode-pa.googleapis.com"));
-        assert!(glob_suffix.excluded("googleapis.com"));
-        assert!(!glob_suffix.excluded("googleapis.org"));
-        let empty = NetSnapshot {
-            exceptions: vec!["".into(), "   ".into()],
-            ..NetSnapshot::default()
-        };
-        assert!(!empty.excluded("daily-cloudcode-pa.googleapis.com"));
+        let wildcard = proxy(&["*.local", "169.254/16", "*.googleapis.com"]);
+        assert!(wildcard.bypasses("daily-cloudcode-pa.googleapis.com"));
+        assert!(!wildcard.bypasses("notgoogleapis.com"));
+        assert!(!wildcard.bypasses("googleapis.org"));
+        assert!(proxy(&["daily-cloudcode-pa.googleapis.com"]).bypasses("DAILY-CLOUDCODE-PA.googleapis.com."));
+        assert!(proxy(&["*"]).bypasses("example.org"));
+        let glob_suffix = proxy(&["*GOOGLEAPIS.COM"]);
+        assert!(glob_suffix.bypasses("daily-cloudcode-pa.googleapis.com"));
+        assert!(glob_suffix.bypasses("googleapis.com"));
+        assert!(!glob_suffix.bypasses("googleapis.org"));
+        assert!(proxy(&[".googleapis.com"]).bypasses("daily-cloudcode-pa.googleapis.com"));
+        assert!(!proxy(&["", "   "]).bypasses("daily-cloudcode-pa.googleapis.com"));
+        assert!(!proxy(&[]).bypasses("daily-cloudcode-pa.googleapis.com"));
     }
 
     #[test]
@@ -639,12 +681,16 @@ mod tests {
             system_proxies: vec![SystemProxy {
                 url: ProxyUrl::parse("http://127.0.0.1:1082").unwrap(),
                 scope: Some("utun4".into()),
+                exceptions: Vec::new(),
             }],
             ..NetSnapshot::default()
         };
+        let mut d = c.clone();
+        d.system_proxies[0].exceptions.push("daily-cloudcode-pa.googleapis.com".into());
         assert_eq!(a.fingerprint(), NetSnapshot::default().fingerprint());
         assert_ne!(a.fingerprint(), b.fingerprint());
         assert_ne!(a.fingerprint(), c.fingerprint());
+        assert_ne!(c.fingerprint(), d.fingerprint());
     }
 
     #[test]

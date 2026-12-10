@@ -2,11 +2,12 @@ use time::OffsetDateTime;
 
 use super::observe::Observed;
 use crate::domain::{
-    CaId, Desired, Digest, Generation, Hostname, HostsError, HostsView, ManagedHosts, OwnedBypass,
-    Payload, ServingConfig, Snapshot, Target, TlsRef, UpstreamPolicy,
+    CaId, Desired, Digest, Generation, Hostname, HostsError, HostsView, ManagedHosts, NoProxyVar,
+    OwnedBypass, OwnedNoProxy, Payload, ServingConfig, Snapshot, Target, TlsRef, UpstreamPolicy,
 };
 use crate::legacy::LegacyAction;
 use crate::system::proxy_bypass::lists_host;
+use crate::system::session_env::lists_no_proxy;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsChoice {
@@ -37,6 +38,12 @@ pub struct BypassChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoProxyChange {
+    pub add: Vec<OwnedNoProxy>,
+    pub remove: Vec<OwnedNoProxy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     PreflightPorts,
     EnsureDirs,
@@ -63,6 +70,9 @@ pub enum Step {
     ProbeLoopback(Check),
     WriteHosts(HostsView),
     SyncProxyBypass(BypassChange),
+    InstallEnvAgent,
+    RemoveEnvAgent,
+    SyncSessionEnv(NoProxyChange),
     FlushDns,
     AwaitDns(ManagedHosts),
     VerifyRealPath(Check),
@@ -110,6 +120,9 @@ impl Step {
             Step::ProbeLoopback(_) => "probe-loopback",
             Step::WriteHosts(_) => "write-hosts",
             Step::SyncProxyBypass(_) => "sync-proxy-bypass",
+            Step::InstallEnvAgent => "install-env-agent",
+            Step::RemoveEnvAgent => "remove-env-agent",
+            Step::SyncSessionEnv(_) => "sync-session-env",
             Step::FlushDns => "flush-dns",
             Step::AwaitDns(_) => "await-dns",
             Step::VerifyRealPath(_) => "verify",
@@ -238,6 +251,35 @@ fn bypass_for(o: &Observed, hosts: &ManagedHosts) -> Vec<OwnedBypass> {
         .collect()
 }
 
+fn sync_session(o: &Observed, wanted: Vec<OwnedNoProxy>) -> Option<Step> {
+    let owned = &o.ledger.no_proxy;
+    let remove: Vec<OwnedNoProxy> = owned.iter().filter(|entry| !wanted.contains(entry)).cloned().collect();
+    let add: Vec<OwnedNoProxy> = wanted
+        .into_iter()
+        .filter(|entry| match &o.session_no_proxy {
+            Ok(env) => !lists_no_proxy(env.value(entry.variable), &entry.host),
+            Err(_) => !owned.contains(entry),
+        })
+        .collect();
+    (!add.is_empty() || !remove.is_empty()).then_some(Step::SyncSessionEnv(NoProxyChange { add, remove }))
+}
+
+fn no_proxy_for(o: &Observed, hosts: &ManagedHosts) -> Vec<OwnedNoProxy> {
+    let variables: Vec<NoProxyVar> = match &o.session_no_proxy {
+        Ok(env) => env.managed(),
+        Err(_) => NoProxyVar::ALL
+            .into_iter()
+            .filter(|variable| {
+                *variable == NoProxyVar::Upper || o.ledger.no_proxy.iter().any(|entry| entry.variable == *variable)
+            })
+            .collect(),
+    };
+    variables
+        .into_iter()
+        .flat_map(|variable| hosts.iter().map(move |host| OwnedNoProxy::new(variable, host.as_str())))
+        .collect()
+}
+
 fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<Plan, PlanError> {
     let doc = o.hosts.as_ref().map_err(|e| PlanError::Hosts(e.clone()))?;
     let target_view = doc.active_view(&desired.hosts, desired.disable_conflicting_hosts)?;
@@ -331,6 +373,10 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
         steps.push(Step::WriteHosts(target_view));
     }
     steps.extend(sync_bypass(o, bypass_for(o, &desired.hosts)));
+    if !o.env_agent_matches {
+        steps.push(Step::InstallEnvAgent);
+    }
+    steps.extend(sync_session(o, no_proxy_for(o, &desired.hosts)));
     steps.extend([
         Step::FlushDns,
         Step::AwaitDns(desired.hosts.clone()),
@@ -374,6 +420,13 @@ pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
         Err(e) => residue.push(format!("cannot restore /etc/hosts: {e}")),
     }
     steps.extend(sync_bypass(o, snapshot.proxy_bypass.clone()));
+    if snapshot.env_agent && !o.env_agent_present {
+        steps.push(Step::InstallEnvAgent);
+    }
+    if !snapshot.env_agent && o.env_agent_present {
+        steps.push(Step::RemoveEnvAgent);
+    }
+    steps.extend(sync_session(o, snapshot.no_proxy.clone()));
 
     let helper_restored = o.helper_sha256 != snapshot.helper_sha256
         && snapshot.helper_sha256.is_some()
@@ -467,6 +520,10 @@ fn plan_release(o: &Observed, uninstall: bool) -> Plan {
         Err(e) => residue.push(format!("cannot release /etc/hosts: {e}")),
     }
     steps.extend(sync_bypass(o, Vec::new()));
+    if o.env_agent_present {
+        steps.push(Step::RemoveEnvAgent);
+    }
+    steps.extend(sync_session(o, Vec::new()));
     if o.job_loaded {
         steps.push(Step::Bootout);
     }

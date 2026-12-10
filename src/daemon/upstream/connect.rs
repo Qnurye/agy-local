@@ -745,6 +745,7 @@ mod tests {
         SystemProxy {
             url: ProxyUrl::parse(url).unwrap(),
             scope: scope.map(str::to_owned),
+            exceptions: Vec::new(),
         }
     }
 
@@ -779,11 +780,13 @@ mod tests {
     #[test]
     fn excepted_host_still_routes_through_system_proxy_before_direct() {
         let net = NetSnapshot {
-            system_proxies: vec![proxy("http://[::1]:8080", None)],
-            exceptions: vec!["*.local".into(), "daily-cloudcode-pa.googleapis.com".into()],
+            system_proxies: vec![SystemProxy {
+                exceptions: vec!["*.local".into(), "daily-cloudcode-pa.googleapis.com".into()],
+                ..proxy("http://[::1]:8080", None)
+            }],
             ..NetSnapshot::default()
         };
-        assert!(net.excluded("daily-cloudcode-pa.googleapis.com"));
+        assert!(net.system_proxies[0].bypasses("daily-cloudcode-pa.googleapis.com"));
         let auto = UpstreamPolicy::Auto { caller_proxy: None };
         assert_eq!(
             kinds(&candidates(&auto, &net)),

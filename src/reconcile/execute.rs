@@ -5,16 +5,17 @@ use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 
-use super::plan::{BypassChange, Check, CommitSpec, FailureKind, Step, TlsChoice};
+use super::plan::{BypassChange, Check, CommitSpec, FailureKind, NoProxyChange, Step, TlsChoice};
 use crate::domain::{
-    CaId, Digest, Generation, HostsDocument, HostsError, ManagedHosts, OwnedBypass, OwnedLedger,
-    ServingConfig, TlsRef,
+    CaId, Digest, Generation, HostsDocument, HostsError, ManagedHosts, NoProxyVar, OwnedBypass,
+    OwnedLedger, OwnedNoProxy, ServingConfig, TlsRef,
 };
 use crate::pki::{self, PkiError};
 use crate::system::dns_cache::resolves_to_loopback_pair;
 use crate::system::keychain::AUTHORIZATION_NOTICE;
 use crate::system::launchd::render_plist;
 use crate::system::proxy_bypass::lists_host;
+use crate::system::session_env::{ENV_AGENT_LABEL, clear_variable, env_agent_plist, merge_no_proxy};
 use crate::system::{curl, FileMode, Machine, ProbeRequest, SysError};
 
 pub const HOSTS_ATTEMPTS: usize = 3;
@@ -136,7 +137,10 @@ impl<'m, 'a> Executor<'m, 'a> {
                 files.ensure_dir(&layout.state_dir, FileMode::DIR)?;
                 files.ensure_dir(&layout.tls_dir, FileMode::DIR)?;
                 files.ensure_dir(&layout.log_dir, FileMode::LOG_DIR)?;
-                for parent in [layout.helper.parent(), layout.plist.parent()].into_iter().flatten() {
+                for parent in [layout.helper.parent(), layout.plist.parent(), layout.env_agent.parent()]
+                    .into_iter()
+                    .flatten()
+                {
                     if !files.exists(parent) {
                         files.ensure_dir(parent, FileMode::DIR)?;
                     }
@@ -199,6 +203,13 @@ impl<'m, 'a> Executor<'m, 'a> {
             }
             Step::WriteHosts(view) => self.rewrite_hosts(|doc| Ok(doc.render(view)))?,
             Step::SyncProxyBypass(change) => self.sync_bypass(change)?,
+            Step::InstallEnvAgent => files.write_atomic(
+                &layout.env_agent,
+                &env_agent_plist(&layout.helper),
+                FileMode::PUBLIC,
+            )?,
+            Step::RemoveEnvAgent => files.remove(&layout.env_agent)?,
+            Step::SyncSessionEnv(change) => self.sync_session(change)?,
             Step::PurgeLegacyHosts(hosts) => {
                 self.rewrite_hosts(|doc| Ok(doc.without_legacy(hosts)))?
             }
@@ -472,6 +483,61 @@ impl<'m, 'a> Executor<'m, 'a> {
         Ok(())
     }
 
+    fn sync_session(&mut self, change: &NoProxyChange) -> Result<(), StepFailure> {
+        for (variable, entries) in by_variable(&change.remove) {
+            self.release_no_proxy(variable, &entries)?;
+        }
+        for (variable, entries) in by_variable(&change.add) {
+            self.claim_no_proxy(variable, &entries)?;
+        }
+        Ok(())
+    }
+
+    fn release_no_proxy(&mut self, variable: NoProxyVar, entries: &[&OwnedNoProxy]) -> Result<(), StepFailure> {
+        let env = self.m.session_env;
+        let hosts: Vec<&str> = entries.iter().map(|entry| entry.host.as_str()).collect();
+        let current = match env.get(variable.name()) {
+            Ok(current) => current,
+            Err(error) => {
+                self.report.warnings.push(format!(
+                    "{variable} in the macOS login session still lists {} ({error}); it clears at the next logout",
+                    hosts.join(", ")
+                ));
+                return Ok(());
+            }
+        };
+        clear_variable(env, variable, &current, &hosts)?;
+        self.update_ledger(|ledger| entries.iter().for_each(|entry| ledger.release_no_proxy(entry)))
+    }
+
+    fn claim_no_proxy(&mut self, variable: NoProxyVar, entries: &[&OwnedNoProxy]) -> Result<(), StepFailure> {
+        let env = self.m.session_env;
+        let skipped = |error: SysError| {
+            format!(
+                "{variable} in the macOS login session was not updated ({error}); the {ENV_AGENT_LABEL} LaunchAgent sets it at the next GUI login"
+            )
+        };
+        let current = match env.get(variable.name()) {
+            Ok(current) => current,
+            Err(error) => {
+                self.report.warnings.push(skipped(error));
+                return Ok(());
+            }
+        };
+        let hosts: Vec<&str> = entries.iter().map(|entry| entry.host.as_str()).collect();
+        let (merged, added) = merge_no_proxy(&current, &hosts);
+        if added.is_empty() {
+            return Ok(());
+        }
+        let claimed: Vec<OwnedNoProxy> = added.iter().map(|host| OwnedNoProxy::new(variable, host)).collect();
+        self.update_ledger(|ledger| claimed.iter().for_each(|entry| ledger.claim_no_proxy(entry)))?;
+        if let Err(error) = env.set(variable.name(), &merged) {
+            self.update_ledger(|ledger| claimed.iter().for_each(|entry| ledger.release_no_proxy(entry)))?;
+            self.report.warnings.push(skipped(error));
+        }
+        Ok(())
+    }
+
     fn retire(&self, sha256: &Digest, id: CaId) -> Result<(), StepFailure> {
         let layout = &self.m.layout;
         let files = self.m.files;
@@ -494,6 +560,14 @@ impl<'m, 'a> Executor<'m, 'a> {
         }
         Ok(())
     }
+}
+
+fn by_variable(entries: &[OwnedNoProxy]) -> BTreeMap<NoProxyVar, Vec<&OwnedNoProxy>> {
+    let mut grouped: BTreeMap<NoProxyVar, Vec<&OwnedNoProxy>> = BTreeMap::new();
+    for entry in entries {
+        grouped.entry(entry.variable).or_default().push(entry);
+    }
+    grouped
 }
 
 fn by_service(entries: &[OwnedBypass]) -> BTreeMap<&str, Vec<&OwnedBypass>> {

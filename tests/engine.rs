@@ -1323,7 +1323,6 @@ async fn trailing_dot_host_canonicalizes_for_passthrough_and_rejects_multiple_do
 
 struct SplitDnsNet {
     system_proxies: Vec<SystemProxy>,
-    exceptions: Vec<String>,
     per_host_dns: HashMap<String, Vec<IpAddr>>,
 }
 
@@ -1332,7 +1331,6 @@ impl NetSource for SplitDnsNet {
         NetSnapshot {
             dns_servers: self.per_host_dns.get(host).cloned().unwrap_or_default(),
             system_proxies: self.system_proxies.clone(),
-            exceptions: self.exceptions.clone(),
             ipv4: true,
             local_addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
             ..NetSnapshot::default()
@@ -1394,8 +1392,8 @@ async fn multi_host_routes_excepted_hosts_through_system_proxy_and_splits_dns_pe
             system_proxies: vec![SystemProxy {
                 url: ProxyUrl::parse(&format!("http://{}", proxy.addr)).unwrap(),
                 scope: Some("utun4".into()),
+                exceptions: vec!["*.example.com".into(), HOST.into()],
             }],
-            exceptions: vec!["*.example.com".into(), HOST.into()],
             per_host_dns,
         });
         let dns = Arc::new(RecordingDns {
@@ -1438,7 +1436,6 @@ async fn multi_host_routes_excepted_hosts_through_system_proxy_and_splits_dns_pe
             .policy(|_| UpstreamPolicy::Direct)
             .net(Arc::new(SplitDnsNet {
                 system_proxies: Vec::new(),
-                exceptions: Vec::new(),
                 per_host_dns,
             }))
             .dns_lookup(Arc::new(RecordingDns {

@@ -8,6 +8,7 @@ pub mod lock;
 pub mod privilege;
 pub mod process;
 pub mod proxy_bypass;
+pub mod session_env;
 
 use std::ffi::OsStr;
 use std::io;
@@ -23,6 +24,7 @@ pub use curl::{CurlResponse, Expectation, ProbeRequest, VerifyError};
 pub use files::{FileMode, FileStore, Owner};
 pub use keychain::KeychainCert;
 pub use proxy_bypass::ProxyBypass;
+pub use session_env::SessionEnv;
 
 pub const LABEL: &str = "dev.agy-local.daemon";
 pub const SAFE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -33,6 +35,7 @@ pub struct Layout {
     pub helper: PathBuf,
     pub helper_prev: PathBuf,
     pub plist: PathBuf,
+    pub env_agent: PathBuf,
     pub state_dir: PathBuf,
     pub tls_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -55,6 +58,7 @@ impl Layout {
             helper: at("/Library/PrivilegedHelperTools/dev.agy-local.daemon"),
             helper_prev: at("/Library/PrivilegedHelperTools/dev.agy-local.daemon.prev"),
             plist: at("/Library/LaunchDaemons/dev.agy-local.daemon.plist"),
+            env_agent: at(session_env::ENV_AGENT_PLIST),
             tls_dir: state_dir.join("tls"),
             state_dir,
             log_dir: at("/Library/Logs/agy-local"),
@@ -211,6 +215,7 @@ pub struct Machine<'a> {
     pub files: &'a dyn FileStore,
     pub ports: &'a dyn PortPreflight,
     pub proxy_bypass: &'a dyn ProxyBypass,
+    pub session_env: &'a dyn SessionEnv,
     pub timing: Timing,
     pub progress: &'a dyn Fn(&str),
 }
@@ -227,6 +232,7 @@ pub struct RealSystem {
     pub ports: process::SystemPorts,
     pub processes: process::SystemProcesses,
     pub proxy_bypass: proxy_bypass::SystemProxyBypass,
+    pub session_env: session_env::SystemSessionEnv,
 }
 
 impl RealSystem {
@@ -242,6 +248,7 @@ impl RealSystem {
             ports: process::SystemPorts::loopback_https(),
             processes: process::SystemProcesses,
             proxy_bypass: proxy_bypass::SystemProxyBypass,
+            session_env: session_env::SystemSessionEnv::of_caller(),
             layout,
         }
     }
@@ -259,6 +266,7 @@ impl RealSystem {
             files: &self.files,
             ports: &self.ports,
             proxy_bypass: &self.proxy_bypass,
+            session_env: &self.session_env,
             timing: Timing::SYSTEM,
             progress,
         }
@@ -309,6 +317,7 @@ mod tests {
         let layout = Layout::system();
         assert_eq!(layout.helper, Path::new("/Library/PrivilegedHelperTools/dev.agy-local.daemon"));
         assert_eq!(layout.plist, Path::new("/Library/LaunchDaemons/dev.agy-local.daemon.plist"));
+        assert_eq!(layout.env_agent, Path::new("/Library/LaunchAgents/dev.agy-local.env.plist"));
         assert_eq!(layout.state(), Path::new("/Library/Application Support/agy-local/state.json"));
         assert_eq!(layout.proxy_auth(), Path::new("/Library/Application Support/agy-local/proxy-auth.json"));
         assert_eq!(layout.socket, Path::new("/var/run/agy-local.sock"));
@@ -328,6 +337,7 @@ mod tests {
     fn rooted_layout_stays_inside_root() {
         let layout = Layout::under(Path::new("/tmp/root"));
         assert_eq!(layout.hosts, Path::new("/tmp/root/private/etc/hosts"));
+        assert_eq!(layout.env_agent, Path::new("/tmp/root/Library/LaunchAgents/dev.agy-local.env.plist"));
         assert!(layout.legacy_ca_file.starts_with("/tmp/root/Library"));
     }
 

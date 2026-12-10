@@ -48,6 +48,8 @@ fn agy_local_fault_rolls_back_every_step_and_preserves_live_instances() {
         "wait-healthy",
         "probe-loopback",
         "write-hosts",
+        "install-env-agent",
+        "sync-session-env",
         "flush-dns",
         "await-dns",
         "verify",
@@ -135,4 +137,38 @@ fn injected_bypass_sync_faults_roll_back_start_and_stay_forward_on_stop() {
     }
     world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
     assert_eq!(world.bypass("Wi-Fi"), MACOS_BYPASS);
+}
+
+#[test]
+fn injected_session_env_faults_roll_back_start_and_stay_forward_on_stop() {
+    let _environment = exclusive();
+    for step in ["install-env-agent", "sync-session-env"] {
+        let world = World::absent(MACOS_HOSTS);
+        world.set_session("NO_PROXY", "localhost");
+        let before = world.fingerprint();
+        inject(Some(step));
+        expect_injected(world.converge(&start_request(desired(Tier::Ultra))), step);
+        inject(None);
+        assert_eq!(world.fingerprint(), before, "{step}");
+    }
+
+    for step in ["remove-env-agent", "sync-session-env"] {
+        let world = World::absent(MACOS_HOSTS);
+        world.set_session("NO_PROXY", "localhost");
+        world.start(Tier::Ultra);
+        assert_eq!(world.session("NO_PROXY"), "localhost,daily-cloudcode-pa.googleapis.com");
+        inject(Some(step));
+        let stop = world.converge(&request(TxnCommand::Stop, Target::Dormant));
+        inject(None);
+        match stop {
+            Err(EngineError::Incomplete { errors, report, .. }) => {
+                assert_eq!(errors[0].step, step);
+                assert!(report.executed.contains(&"bootout"), "{step}");
+            }
+            other => panic!("{step}: expected forward failure, got {other:?}"),
+        }
+        world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+        assert_eq!(world.session("NO_PROXY"), "localhost", "{step}");
+        assert!(world.file(&world.layout.env_agent).is_none(), "{step}");
+    }
 }

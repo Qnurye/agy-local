@@ -18,8 +18,8 @@ use agy_local::pki;
 use agy_local::reconcile::{self, EngineError, Outcome, Request};
 use agy_local::system::{
     CurlProbe, CurlResponse, DaemonControl, DnsCache, FileMode, FileStore, HostsFile, Keychain,
-    KeychainCert, Launchd, Layout, Machine, PortPreflight, ProbeRequest, ProxyBypass, SysError,
-    Timing,
+    KeychainCert, Launchd, Layout, Machine, PortPreflight, ProbeRequest, ProxyBypass, SessionEnv,
+    SysError, Timing,
 };
 use time::OffsetDateTime;
 
@@ -60,6 +60,8 @@ pub struct State {
     pub trust_prompts: u32,
     pub versions: BTreeMap<Vec<u8>, String>,
     pub services: BTreeMap<String, NetworkService>,
+    pub session: BTreeMap<String, String>,
+    pub no_session: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub struct Fingerprint {
     pub keychain: BTreeSet<Digest>,
     pub loaded: bool,
     pub bypass: BTreeMap<String, Vec<String>>,
+    pub session: BTreeMap<String, String>,
 }
 
 pub struct World {
@@ -119,6 +122,7 @@ impl World {
             "/usr/local/bin",
             "/Library/PrivilegedHelperTools",
             "/Library/LaunchDaemons",
+            "/Library/LaunchAgents",
             "/Library/Application Support",
             "/Library/Logs",
             "/var/run",
@@ -163,6 +167,7 @@ impl World {
                 .iter()
                 .map(|(name, service)| (name.clone(), service.domains.clone()))
                 .collect(),
+            session: state.session.clone(),
         }
     }
 
@@ -227,6 +232,18 @@ impl World {
             .unwrap_or_default()
     }
 
+    pub fn set_session(&self, name: &str, value: &str) {
+        self.state().session.insert(name.to_owned(), value.to_owned());
+    }
+
+    pub fn session(&self, name: &str) -> String {
+        self.state().session.get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn without_session(&self, absent: bool) {
+        self.state().no_session = absent;
+    }
+
     pub fn ops(&self) -> Vec<String> {
         self.state().ops.clone()
     }
@@ -255,6 +272,7 @@ impl World {
             files: self,
             ports: self,
             proxy_bypass: self,
+            session_env: self,
             timing: Timing {
                 health_timeout: Duration::from_millis(30),
                 health_interval: Duration::from_millis(5),
@@ -696,5 +714,37 @@ impl ProxyBypass for World {
                 detail: "** Error: The parameters were not valid.".into(),
             }),
         }
+    }
+}
+
+impl World {
+    fn session_gate(&self, op: &str, name: &str) -> Result<(), SysError> {
+        self.gate(&format!("session-{op}:{name}"))?;
+        if self.state().no_session {
+            return Err(SysError::Command {
+                program: format!("launchctl {op}env"),
+                detail: agy_local::system::session_env::NO_SESSION.to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SessionEnv for World {
+    fn get(&self, name: &str) -> Result<String, SysError> {
+        self.session_gate("get", name)?;
+        Ok(self.session(name))
+    }
+
+    fn set(&self, name: &str, value: &str) -> Result<(), SysError> {
+        self.session_gate("set", name)?;
+        self.set_session(name, value);
+        Ok(())
+    }
+
+    fn unset(&self, name: &str) -> Result<(), SysError> {
+        self.session_gate("unset", name)?;
+        self.state().session.remove(name);
+        Ok(())
     }
 }

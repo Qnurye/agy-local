@@ -20,6 +20,8 @@ curl -fsSL https://github.com/Qnurye/agy-local/releases/latest/download/install.
 
 首次安装会在图形界面弹出一次 macOS 系统钥匙串管理员授权框，用于信任本机独立生成的受限根 CA（仅允许目标域名，根私钥签发叶证书后即在内存中销毁，永不落盘）。升级只需重复执行上面的安装命令。
 
+开启 Shadowrocket、Clash 等系统代理或 VPN 时，`agy` 会忽略 macOS 代理例外列表，只遵循 `NO_PROXY`。`agy-local start` 会通过 LaunchAgent（`/Library/LaunchAgents/dev.agy-local.env.plist`）自动把托管域名写入 macOS 登录会话的 `NO_PROXY`，对所有 shell 与 GUI 应用生效，无需改动个人 dotfiles，重启终端或 Antigravity 后生效。`stop` 与 `uninstall` 只移除 agy-local 自己添加的条目。
+
 ## 常用命令
 
 ```sh

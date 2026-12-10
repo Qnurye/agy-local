@@ -13,8 +13,8 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::daemon::upstream::netconf::{NetSnapshot, NetSource, SystemNet, SystemProxy};
 use crate::domain::{
-    CaId, Desired, Digest, HostsDocument, Hostname, ManagedHosts, OwnedLedger, Payload, ProxyUrl,
-    PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
+    CaId, Desired, Digest, HostsDocument, Hostname, ManagedHosts, NoProxyVar, OwnedLedger, Payload,
+    ProxyUrl, PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
 };
 use crate::ipc::{ControlClient, DaemonStatus, UpstreamSummary};
 use crate::legacy::{self, LegacyFile};
@@ -25,6 +25,7 @@ use crate::system::keychain::{KeychainCert, SystemKeychain};
 use crate::system::lock::{self, LockError, LockGuard};
 use crate::system::privilege::{self, ElevationError};
 use crate::system::process::SystemProcesses;
+use crate::system::session_env::{self, NoProxyEnv, SystemSessionEnv};
 use crate::system::{DnsCache, Keychain, Layout, ProcessInspector, RealSystem, SysError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +101,14 @@ pub enum Command {
     Version,
     #[command(hide = true)]
     Serve,
+    #[command(name = "apply-env", hide = true)]
+    ApplyEnv(ApplyEnvArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyEnvArgs {
+    #[arg(long = "clear", value_name = "HOST", num_args = 1..)]
+    pub clear: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -374,9 +383,40 @@ fn response_value(bytes: Option<&[u8]>) -> Value {
     }
 }
 
-fn post_start_notices(layout: &Layout, outcome: &Outcome, purging: bool) {
+pub fn no_proxy_covers(env: &NoProxyEnv, host: &str) -> bool {
+    let values: Vec<&str> = NoProxyVar::ALL
+        .into_iter()
+        .map(|variable| env.value(variable))
+        .filter(|value| !value.trim().is_empty())
+        .collect();
+    !values.is_empty()
+        && values
+            .iter()
+            .all(|value| value.split(',').any(|entry| no_proxy_matches(entry, host)))
+}
+
+fn uncovered<'a>(env: &NoProxyEnv, hosts: &'a ManagedHosts) -> Vec<&'a str> {
+    hosts.iter().map(Hostname::as_str).filter(|host| !no_proxy_covers(env, host)).collect()
+}
+
+pub fn session_env_notice(hosts: &ManagedHosts, proxy_active: bool, applied: bool, session_covers: bool) -> Option<String> {
+    let joined = hosts.to_strings().join(",");
+    (session_covers && (proxy_active || applied)).then(|| {
+        format!(
+            "NO_PROXY lists {joined} in the macOS login session, so every shell and GUI app picks it up after you restart your terminal or Antigravity; in an already-open shell run: export NO_PROXY=\"${{NO_PROXY:+$NO_PROXY,}}{joined}\""
+        )
+    })
+}
+
+fn post_start_notices(layout: &Layout, outcome: &Outcome, hosts: &ManagedHosts, purging: bool) {
     if outcome.legacy.present() && !purging {
         say(legacy::SECURITY_NOTICE);
+    }
+    let session_covers = NoProxyEnv::read(&SystemSessionEnv::of_caller()).is_ok_and(|env| uncovered(&env, hosts).is_empty());
+    let proxy_active = !SystemNet.snapshot(hosts.primary().as_str()).system_proxies.is_empty();
+    let applied = outcome.report.executed.contains(&"sync-session-env");
+    if let Some(notice) = session_env_notice(hosts, proxy_active, applied, session_covers) {
+        say(&notice);
     }
     if !SystemProcesses.find("Antigravity.app").is_empty() {
         say(ANTIGRAVITY_NOTICE);
@@ -415,7 +455,7 @@ fn start(args: StartArgs) -> Exit {
             Err(error) => return engine_failure(json, "start", &error),
         };
         warn_all(&outcome);
-        post_start_notices(&layout, &outcome, args.purge_legacy);
+        post_start_notices(&layout, &outcome, &desired.hosts, args.purge_legacy);
         let purged = if args.purge_legacy {
             match purge_after(&layout, json, "start") {
                 Ok(purged) => Some(purged),
@@ -979,33 +1019,78 @@ fn upstream_check(layout: &Layout, o: &Observation) -> (Check, Option<UpstreamSu
     (evaluate_upstream(&summary, reprobed), Some(summary))
 }
 
-pub fn evaluate_proxy_bypass(net: &NetSnapshot, hosts: &ManagedHosts) -> Check {
+pub const SHELL_NOTE: &str = "session NO_PROXY is set; restart your terminal or export NO_PROXY in this shell";
+
+fn exceptions_status(proxy: &SystemProxy, hosts: &ManagedHosts) -> String {
+    let missing: Vec<&str> = hosts.iter().map(Hostname::as_str).filter(|host| !proxy.bypasses(host)).collect();
+    if missing.is_empty() {
+        format!("{} bypasses every managed host", proxy.describe())
+    } else {
+        format!("{} does not bypass {}", proxy.describe(), missing.join(", "))
+    }
+}
+
+pub fn evaluate_proxy_bypass(
+    net: &NetSnapshot,
+    hosts: &ManagedHosts,
+    session: &Result<NoProxyEnv, String>,
+    shell: Option<&NoProxyEnv>,
+) -> Check {
     if net.system_proxies.is_empty() {
         return check("proxy-bypass", Verdict::Ok, "no system proxy enabled");
     }
-    let active: Vec<String> = net.system_proxies.iter().map(SystemProxy::describe).collect();
-    let uncovered: Vec<&str> = hosts.iter().map(Hostname::as_str).filter(|host| !net.excluded(host)).collect();
-    if uncovered.is_empty() {
-        return check(
-            "proxy-bypass",
-            Verdict::Ok,
-            format!("system proxy {} bypasses {}", active.join(", "), hosts.to_strings().join(", ")),
+    let active = net.system_proxies.iter().map(SystemProxy::describe).collect::<Vec<_>>().join(", ");
+    let exceptions = net
+        .system_proxies
+        .iter()
+        .map(|proxy| exceptions_status(proxy, hosts))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let missing = match session {
+        Err(reason) => {
+            return check(
+                "proxy-bypass",
+                Verdict::Warn,
+                format!(
+                    "system proxy {active} is active and the login-session NO_PROXY cannot be read ({reason}); agy ignores macOS ExceptionsList and requires NO_PROXY; ExceptionsList per scope: {exceptions}"
+                ),
+            );
+        }
+        Ok(env) => uncovered(env, hosts),
+    };
+    if missing.is_empty() {
+        let mut detail = format!(
+            "login-session NO_PROXY covers {} while system proxy {active} is active; ExceptionsList per scope: {exceptions}",
+            hosts.to_strings().join(", ")
         );
+        if shell.is_some_and(|shell| !uncovered(shell, hosts).is_empty()) {
+            detail.push_str("; ");
+            detail.push_str(SHELL_NOTE);
+        }
+        return check("proxy-bypass", Verdict::Ok, detail);
     }
     check(
         "proxy-bypass",
         Verdict::Warn,
         format!(
-            "system proxy {} is active and {} is not in its ExceptionsList, so Antigravity sends it to the proxy instead of agy-local; add {} to the proxy tool's bypass / skip-proxy list or rerun `sudo agy-local start`",
-            active.join(", "),
-            uncovered.join(", "),
-            uncovered.join(", ")
+            "system proxy {active} is active and the login-session NO_PROXY does not list {}; agy ignores macOS ExceptionsList and requires NO_PROXY, so it sends them to the proxy instead of agy-local; rerun `sudo agy-local start`; ExceptionsList per scope: {exceptions}",
+            missing.join(", ")
         ),
     )
 }
 
+fn shell_no_proxy() -> NoProxyEnv {
+    let read = |variable: NoProxyVar| std::env::var(variable.name()).unwrap_or_default();
+    NoProxyEnv {
+        upper: read(NoProxyVar::Upper),
+        lower: read(NoProxyVar::Lower),
+    }
+}
+
 fn proxy_bypass_check(hosts: &ManagedHosts) -> Check {
-    evaluate_proxy_bypass(&SystemNet.snapshot(hosts.primary().as_str()), hosts)
+    let session = NoProxyEnv::read(&SystemSessionEnv::of_caller()).map_err(|error| error.to_string());
+    let shell = (!privilege::is_root()).then(shell_no_proxy);
+    evaluate_proxy_bypass(&SystemNet.snapshot(hosts.primary().as_str()), hosts, &session, shell.as_ref())
 }
 
 pub fn is_antigravity_process(command: &str) -> bool {
@@ -1165,6 +1250,38 @@ fn doctor(args: OutputArgs) -> Exit {
     exit
 }
 
+pub fn committed_hosts(state: io::Result<Vec<u8>>) -> Result<Option<ManagedHosts>, String> {
+    match state {
+        Ok(bytes) => ServingConfig::from_json(&bytes).map(|config| Some(config.hosts)).map_err(|e| e.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn apply_env(args: ApplyEnvArgs) -> Exit {
+    let env = SystemSessionEnv::of_caller();
+    let result = if args.clear.is_empty() {
+        let layout = Layout::system();
+        committed_hosts(fs::read(layout.state())).and_then(|hosts| match hosts {
+            Some(hosts) => {
+                let names: Vec<&str> = hosts.iter().map(Hostname::as_str).collect();
+                session_env::apply_hosts(&env, &names).map(drop).map_err(|e| e.to_string())
+            }
+            None => Ok(()),
+        })
+    } else {
+        let names: Vec<&str> = args.clear.iter().map(String::as_str).collect();
+        session_env::clear_hosts(&env, &names).map_err(|e| e.to_string())
+    };
+    match result {
+        Ok(()) => Exit::OK,
+        Err(message) => {
+            say(&format!("apply-env: {message}"));
+            Exit::INTERNAL
+        }
+    }
+}
+
 fn payload(args: PayloadArgs) -> Exit {
     let mut out = io::stdout().lock();
     match out.write_all(args.tier.builtin_body()).and_then(|()| out.flush()) {
@@ -1187,6 +1304,7 @@ pub fn dispatch(command: Command) -> Exit {
             Exit::OK
         }
         Command::Serve => Exit(u8::try_from(crate::daemon::serve()).unwrap_or(1)),
+        Command::ApplyEnv(args) => apply_env(args),
     }
 }
 
@@ -1281,6 +1399,12 @@ mod tests {
         assert!(matches!(parse(&["payload", "--tier", "pro"]).unwrap().command, Command::Payload(PayloadArgs { tier: Tier::Pro })));
         assert!(matches!(parse(&["serve"]).unwrap().command, Command::Serve));
         assert!(!Cli::command().render_help().to_string().contains("serve"));
+        let Command::ApplyEnv(apply) = parse(&["apply-env"]).unwrap().command else { panic!() };
+        assert!(apply.clear.is_empty());
+        let Command::ApplyEnv(clear) = parse(&["apply-env", "--clear", DAILY, OTHER, "--clear", "x.example.com"]).unwrap().command else { panic!() };
+        assert_eq!(clear.clear, [DAILY, OTHER, "x.example.com"]);
+        assert!(parse(&["apply-env", "--clear"]).is_err());
+        assert!(!Cli::command().render_help().to_string().contains("apply-env"));
         assert_eq!(parse(&["--version"]).unwrap_err().exit_code(), 0);
     }
 
@@ -1424,60 +1548,176 @@ mod tests {
         assert!(!is_antigravity_process("/usr/bin/vim notes-about-agy --cloud_code_endpoint"));
     }
 
-    fn system_proxy(url: &str, scope: Option<&str>) -> SystemProxy {
+    fn system_proxy(url: &str, scope: Option<&str>, exceptions: &[&str]) -> SystemProxy {
         SystemProxy {
             url: ProxyUrl::parse(url).unwrap(),
             scope: scope.map(str::to_owned),
+            exceptions: exceptions.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    fn no_proxy(upper: &str, lower: &str) -> NoProxyEnv {
+        NoProxyEnv {
+            upper: upper.to_owned(),
+            lower: lower.to_owned(),
+        }
+    }
+
+    const DAILY: &str = "daily-cloudcode-pa.googleapis.com";
+    const OTHER: &str = "cloudcode-pa.example.com";
+
+    fn two_hosts() -> ManagedHosts {
+        ManagedHosts::new(vec![Hostname::parse(DAILY).unwrap(), Hostname::parse(OTHER).unwrap()]).unwrap()
+    }
+
+    fn shadowrocket_net() -> NetSnapshot {
+        NetSnapshot {
+            system_proxies: vec![
+                system_proxy("http://127.0.0.1:1082", Some("utun10"), &["captive.apple.com"]),
+                system_proxy("http://127.0.0.1:7890", None, &["*.local", "169.254/16", DAILY]),
+            ],
+            ..NetSnapshot::default()
+        }
+    }
+
+    fn assert_mentions(check: &Check, needles: &[&str]) {
+        for needle in needles {
+            assert!(check.detail.contains(needle), "{needle}: {}", check.detail);
         }
     }
 
     #[test]
-    fn proxy_bypass_check_warns_until_every_managed_host_is_excepted() {
-        let hosts = ManagedHosts::new(vec![
-            Hostname::parse("daily-cloudcode-pa.googleapis.com").unwrap(),
-            Hostname::parse("cloudcode-pa.example.com").unwrap(),
-        ])
-        .unwrap();
-        let direct = evaluate_proxy_bypass(&NetSnapshot::default(), &hosts);
-        assert_eq!((direct.name, direct.verdict, direct.detail.as_str()), ("proxy-bypass", Verdict::Ok, "no system proxy enabled"));
-
-        let mut net = NetSnapshot {
-            system_proxies: vec![
-                system_proxy("http://127.0.0.1:1082", Some("utun4")),
-                system_proxy("http://127.0.0.1:7890", None),
-            ],
-            exceptions: vec!["*.local".into(), "169.254/16".into()],
-            ..NetSnapshot::default()
-        };
-        let uncovered = evaluate_proxy_bypass(&net, &hosts);
-        assert_eq!(uncovered.verdict, Verdict::Warn);
-        for needle in [
-            "http://127.0.0.1:1082 (utun4)",
-            "http://127.0.0.1:7890",
-            "daily-cloudcode-pa.googleapis.com, cloudcode-pa.example.com",
-            "sudo agy-local start",
-        ] {
-            assert!(uncovered.detail.contains(needle), "{needle}: {}", uncovered.detail);
+    fn proxy_bypass_check_is_ok_without_any_system_proxy() {
+        let hosts = two_hosts();
+        for session in [Ok(NoProxyEnv::default()), Err("no GUI login session".to_owned())] {
+            let direct = evaluate_proxy_bypass(&NetSnapshot::default(), &hosts, &session, None);
+            assert_eq!((direct.name, direct.verdict, direct.detail.as_str()), ("proxy-bypass", Verdict::Ok, "no system proxy enabled"));
         }
+    }
 
-        net.exceptions.push("*.googleapis.com".into());
-        let partial = evaluate_proxy_bypass(&net, &hosts);
+    #[test]
+    fn proxy_bypass_check_warns_until_login_session_no_proxy_lists_every_host() {
+        let hosts = two_hosts();
+        let net = shadowrocket_net();
+        let missing = evaluate_proxy_bypass(&net, &hosts, &Ok(NoProxyEnv::default()), None);
+        assert_eq!(missing.verdict, Verdict::Warn);
+        assert_mentions(
+            &missing,
+            &[
+                "http://127.0.0.1:1082 (utun10), http://127.0.0.1:7890 is active",
+                "does not list daily-cloudcode-pa.googleapis.com, cloudcode-pa.example.com",
+                "agy ignores macOS ExceptionsList and requires NO_PROXY",
+                "sudo agy-local start",
+                "http://127.0.0.1:1082 (utun10) does not bypass daily-cloudcode-pa.googleapis.com, cloudcode-pa.example.com",
+                "http://127.0.0.1:7890 does not bypass cloudcode-pa.example.com",
+            ],
+        );
+
+        let partial = evaluate_proxy_bypass(&net, &hosts, &Ok(no_proxy(&format!("localhost,{DAILY}"), "")), None);
         assert_eq!(partial.verdict, Verdict::Warn);
-        assert!(partial.detail.contains("and cloudcode-pa.example.com is not"), "{}", partial.detail);
-        assert!(!partial.detail.contains("daily-cloudcode-pa.googleapis.com is not"), "{}", partial.detail);
+        assert_mentions(&partial, &["does not list cloudcode-pa.example.com;"]);
 
-        net.exceptions.push("CLOUDCODE-PA.EXAMPLE.COM".into());
-        let covered = evaluate_proxy_bypass(&net, &hosts);
-        assert_eq!(covered.verdict, Verdict::Ok);
-        assert!(covered.detail.contains("http://127.0.0.1:1082 (utun4)"), "{}", covered.detail);
+        let stale_lower = evaluate_proxy_bypass(&net, &hosts, &Ok(no_proxy(&format!("{DAILY},.example.com"), "localhost")), None);
+        assert_eq!(stale_lower.verdict, Verdict::Warn);
+
+        let unreadable = evaluate_proxy_bypass(&net, &hosts, &Err(session_env::NO_SESSION.to_owned()), None);
+        assert_eq!(unreadable.verdict, Verdict::Warn);
+        assert_mentions(&unreadable, &["cannot be read", "SUDO_UID", "requires NO_PROXY"]);
 
         let active = Assessment {
             state: "active",
             issues: Vec::new(),
         };
-        assert_eq!(doctor_exit(&active, std::slice::from_ref(&covered)), Exit::OK);
-        assert_eq!(doctor_exit(&active, &[direct, uncovered]), Exit::DEGRADED);
-        assert_eq!(Exit::DEGRADED.0, 11);
+        assert_eq!(doctor_exit(&active, &[missing, partial, unreadable]), Exit::DEGRADED);
+    }
+
+    #[test]
+    fn exceptions_on_every_scope_never_substitute_for_session_no_proxy() {
+        let hosts = two_hosts();
+        let excepted = NetSnapshot {
+            system_proxies: vec![
+                system_proxy("http://127.0.0.1:1082", Some("utun10"), &["*.googleapis.com", "*.example.com"]),
+                system_proxy("http://127.0.0.1:7890", None, &["*"]),
+            ],
+            ..NetSnapshot::default()
+        };
+        let check = evaluate_proxy_bypass(&excepted, &hosts, &Ok(NoProxyEnv::default()), None);
+        assert_eq!(check.verdict, Verdict::Warn);
+        assert_mentions(
+            &check,
+            &[
+                "http://127.0.0.1:1082 (utun10) bypasses every managed host",
+                "http://127.0.0.1:7890 bypasses every managed host",
+            ],
+        );
+    }
+
+    #[test]
+    fn covered_session_is_ok_and_notes_a_shell_that_has_not_picked_it_up() {
+        let hosts = two_hosts();
+        let net = shadowrocket_net();
+        let session = Ok(no_proxy(&format!("localhost,{DAILY},.example.com"), ""));
+        let covered = evaluate_proxy_bypass(&net, &hosts, &session, None);
+        assert_eq!(covered.verdict, Verdict::Ok);
+        assert_mentions(
+            &covered,
+            &[
+                "login-session NO_PROXY covers daily-cloudcode-pa.googleapis.com, cloudcode-pa.example.com",
+                "http://127.0.0.1:1082 (utun10) does not bypass daily-cloudcode-pa.googleapis.com",
+            ],
+        );
+        assert!(!covered.detail.contains(SHELL_NOTE), "{}", covered.detail);
+
+        let stale_shell = evaluate_proxy_bypass(&net, &hosts, &session, Some(&no_proxy("localhost", "")));
+        assert_eq!(stale_shell.verdict, Verdict::Ok);
+        assert!(stale_shell.detail.ends_with(SHELL_NOTE), "{}", stale_shell.detail);
+
+        let fresh_shell = evaluate_proxy_bypass(&net, &hosts, &session, Some(&no_proxy("", "*")));
+        assert!(!fresh_shell.detail.contains(SHELL_NOTE), "{}", fresh_shell.detail);
+
+        let both = evaluate_proxy_bypass(&net, &hosts, &Ok(no_proxy(&format!("{DAILY},{OTHER}"), &format!("{OTHER},{DAILY}"))), None);
+        assert_eq!(both.verdict, Verdict::Ok);
+
+        let active = Assessment {
+            state: "active",
+            issues: Vec::new(),
+        };
+        assert_eq!(doctor_exit(&active, &[covered, stale_shell]), Exit::OK);
+    }
+
+    #[test]
+    fn no_proxy_coverage_requires_every_set_variable_to_match() {
+        assert!(!no_proxy_covers(&NoProxyEnv::default(), DAILY));
+        assert!(no_proxy_covers(&no_proxy(DAILY, ""), DAILY));
+        assert!(no_proxy_covers(&no_proxy("", ".googleapis.com"), DAILY));
+        assert!(no_proxy_covers(&no_proxy(&format!(" localhost , {}:443", DAILY.to_uppercase()), ""), DAILY));
+        assert!(!no_proxy_covers(&no_proxy(DAILY, "localhost"), DAILY));
+        assert!(!no_proxy_covers(&no_proxy(&format!("{DAILY}:8443"), ""), DAILY));
+    }
+
+    #[test]
+    fn start_notice_explains_the_login_session_and_the_current_shell() {
+        let hosts = ManagedHosts::default();
+        let notice = session_env_notice(&hosts, true, false, true).unwrap();
+        assert!(notice.contains("macOS login session"), "{notice}");
+        assert!(notice.contains("restart your terminal or Antigravity"), "{notice}");
+        assert!(
+            notice.ends_with(r#"export NO_PROXY="${NO_PROXY:+$NO_PROXY,}daily-cloudcode-pa.googleapis.com""#),
+            "{notice}"
+        );
+        assert!(session_env_notice(&two_hosts(), false, true, true).unwrap().ends_with(&format!("{DAILY},{OTHER}\"")));
+        assert_eq!(session_env_notice(&hosts, false, false, true), None);
+        assert_eq!(session_env_notice(&hosts, true, true, false), None);
+    }
+
+    #[test]
+    fn apply_env_reads_committed_hosts_and_tolerates_a_missing_state_file() {
+        assert_eq!(committed_hosts(Err(io::Error::from(io::ErrorKind::NotFound))), Ok(None));
+        assert!(committed_hosts(Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+        assert!(committed_hosts(Ok(b"{}".to_vec())).is_err());
+        let mut state = config(4, OffsetDateTime::now_utc());
+        state.hosts = two_hosts();
+        assert_eq!(committed_hosts(Ok(state.to_json())), Ok(Some(two_hosts())));
     }
 
     #[test]

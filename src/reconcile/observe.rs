@@ -8,6 +8,7 @@ use crate::ipc::DaemonStatus;
 use crate::legacy::{self, LegacyFindings};
 use crate::pki::{self, CertInfo};
 use crate::system::launchd::render_plist;
+use crate::system::session_env::{NoProxyEnv, env_agent_plist};
 use crate::system::{Layout, Machine, SysError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,9 @@ pub struct Observed {
     pub socket_present: bool,
     pub txn: Option<TxnFile>,
     pub bypass_lists: BTreeMap<String, Vec<String>>,
+    pub env_agent_present: bool,
+    pub env_agent_matches: bool,
+    pub session_no_proxy: Result<NoProxyEnv, String>,
 }
 
 impl Observed {
@@ -118,6 +122,7 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
             Some((service, domains))
         })
         .collect();
+    let env_agent = files.read(&layout.env_agent)?;
     Ok(Observed {
         self_sha256,
         helper_sha256: files.sha256(&layout.helper)?,
@@ -142,6 +147,9 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
         socket_present: files.exists(&layout.socket),
         txn,
         bypass_lists,
+        env_agent_matches: env_agent.as_deref() == Some(env_agent_plist(&layout.helper).as_slice()),
+        env_agent_present: env_agent.is_some(),
+        session_no_proxy: NoProxyEnv::read(m.session_env).map_err(|error| error.to_string()),
     })
 }
 

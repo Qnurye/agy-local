@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 use super::observe::Observed;
 use crate::domain::config::SCHEMA;
 use crate::domain::{Digest, HostsView, Snapshot, TxnCommand, TxnFile, TxnGoal};
+use crate::system::session_env::ENV_AGENT_PLIST;
 use crate::system::{FileMode, Machine, SysError};
 
 pub fn capture(o: &Observed) -> Snapshot {
@@ -20,6 +21,9 @@ pub fn capture(o: &Observed) -> Snapshot {
     let mut proxy_bypass = o.ledger.proxy_bypass.clone();
     proxy_bypass.sort();
     proxy_bypass.dedup();
+    let mut no_proxy = o.ledger.no_proxy.clone();
+    no_proxy.sort();
+    no_proxy.dedup();
     Snapshot {
         committed: o.committed.clone(),
         job_loaded: o.job_loaded,
@@ -31,6 +35,8 @@ pub fn capture(o: &Observed) -> Snapshot {
         trusted_cas,
         helper_sha256: o.helper_sha256,
         proxy_bypass,
+        env_agent: o.env_agent_present,
+        no_proxy,
     }
 }
 
@@ -77,6 +83,21 @@ pub fn differences(expected: &Snapshot, actual: &Snapshot) -> Vec<String> {
     }
     for missing in expected.proxy_bypass.iter().filter(|entry| !actual.proxy_bypass.contains(entry)) {
         out.push(format!("{} is no longer in the {} proxy bypass list", missing.host, missing.service));
+    }
+    if expected.env_agent != actual.env_agent {
+        out.push(format!(
+            "{ENV_AGENT_PLIST} present={} but snapshot expects {}",
+            actual.env_agent, expected.env_agent
+        ));
+    }
+    for extra in actual.no_proxy.iter().filter(|entry| !expected.no_proxy.contains(entry)) {
+        out.push(format!(
+            "{} is still in the login-session {}; it clears at logout, or remove it with: launchctl setenv {} <remaining hosts>",
+            extra.host, extra.variable, extra.variable
+        ));
+    }
+    for missing in expected.no_proxy.iter().filter(|entry| !actual.no_proxy.contains(entry)) {
+        out.push(format!("{} is no longer in the login-session {}", missing.host, missing.variable));
     }
     out
 }

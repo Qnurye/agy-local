@@ -696,6 +696,10 @@ pub struct Snapshot {
     pub helper_sha256: Option<Digest>,
     #[serde(default)]
     pub proxy_bypass: Vec<OwnedBypass>,
+    #[serde(default)]
+    pub env_agent: bool,
+    #[serde(default)]
+    pub no_proxy: Vec<OwnedNoProxy>,
 }
 
 impl Snapshot {
@@ -706,6 +710,8 @@ impl Snapshot {
             && self.trusted_cas.is_empty()
             && self.helper_sha256.is_none()
             && self.proxy_bypass.is_empty()
+            && !self.env_agent
+            && self.no_proxy.is_empty()
     }
 
     pub fn is_drifted(&self) -> bool {
@@ -822,12 +828,54 @@ impl OwnedBypass {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NoProxyVar {
+    #[serde(rename = "NO_PROXY")]
+    Upper,
+    #[serde(rename = "no_proxy")]
+    Lower,
+}
+
+impl NoProxyVar {
+    pub const ALL: [NoProxyVar; 2] = [NoProxyVar::Upper, NoProxyVar::Lower];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NoProxyVar::Upper => "NO_PROXY",
+            NoProxyVar::Lower => "no_proxy",
+        }
+    }
+}
+
+impl fmt::Display for NoProxyVar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OwnedNoProxy {
+    pub variable: NoProxyVar,
+    pub host: String,
+}
+
+impl OwnedNoProxy {
+    pub fn new(variable: NoProxyVar, host: &str) -> Self {
+        Self {
+            variable,
+            host: host.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedLedger {
     pub schema: u32,
     pub cas: Vec<OwnedCa>,
     #[serde(default)]
     pub proxy_bypass: Vec<OwnedBypass>,
+    #[serde(default)]
+    pub no_proxy: Vec<OwnedNoProxy>,
 }
 
 impl Default for OwnedLedger {
@@ -836,6 +884,7 @@ impl Default for OwnedLedger {
             schema: SCHEMA,
             cas: Vec::new(),
             proxy_bypass: Vec::new(),
+            no_proxy: Vec::new(),
         }
     }
 }
@@ -876,8 +925,18 @@ impl OwnedLedger {
         self.proxy_bypass.retain(|owned| owned != entry);
     }
 
+    pub fn claim_no_proxy(&mut self, entry: &OwnedNoProxy) {
+        if !self.no_proxy.contains(entry) {
+            self.no_proxy.push(entry.clone());
+        }
+    }
+
+    pub fn release_no_proxy(&mut self, entry: &OwnedNoProxy) {
+        self.no_proxy.retain(|owned| owned != entry);
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.cas.is_empty() && self.proxy_bypass.is_empty()
+        self.cas.is_empty() && self.proxy_bypass.is_empty() && self.no_proxy.is_empty()
     }
 }
 
@@ -1088,6 +1147,8 @@ mod tests {
             trusted_cas: vec![Digest::of(b"ca")],
             helper_sha256: Some(Digest::of(b"helper")),
             proxy_bypass: vec![OwnedBypass::new("Wi-Fi", "daily-cloudcode-pa.googleapis.com")],
+            env_agent: true,
+            no_proxy: vec![OwnedNoProxy::new(NoProxyVar::Upper, "daily-cloudcode-pa.googleapis.com")],
         };
         let txn = |command: TxnCommand, to: TxnGoal| TxnFile {
             schema: SCHEMA,
@@ -1118,28 +1179,35 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&start).unwrap()).unwrap();
         assert_eq!(roundtrip, start);
         assert!(!from.is_absent());
-        let bypass_only = Snapshot {
+        let absent = Snapshot {
             committed: None,
             job_loaded: false,
             hosts: HostsView::default(),
             trusted_cas: Vec::new(),
             helper_sha256: None,
-            proxy_bypass: from.proxy_bypass.clone(),
+            proxy_bypass: Vec::new(),
+            env_agent: false,
+            no_proxy: Vec::new(),
         };
-        assert!(!bypass_only.is_absent());
-        assert!(Snapshot { proxy_bypass: Vec::new(), ..bypass_only }.is_absent());
+        assert!(absent.is_absent());
+        assert!(!Snapshot { proxy_bypass: from.proxy_bypass.clone(), ..absent.clone() }.is_absent());
+        assert!(!Snapshot { env_agent: true, ..absent.clone() }.is_absent());
+        assert!(!Snapshot { no_proxy: from.no_proxy.clone(), ..absent }.is_absent());
     }
 
     #[test]
-    fn v1_owned_and_txn_files_without_proxy_bypass_still_load() {
+    fn v1_owned_and_txn_files_without_proxy_bypass_or_no_proxy_still_load() {
         let mut ledger = OwnedLedger::default();
         ledger.record_intent(CaId::from_bytes([1, 2, 3, 4]), Digest::of(b"ca"), datetime!(2026-12-09 12:00:00 UTC));
         let mut v1 = serde_json::to_value(&ledger).unwrap();
         v1.as_object_mut().unwrap().remove("proxy_bypass");
+        v1.as_object_mut().unwrap().remove("no_proxy");
         assert!(!v1.to_string().contains("proxy_bypass"));
+        assert!(!v1.to_string().contains("no_proxy"));
         let loaded: OwnedLedger = serde_json::from_value(v1).unwrap();
         assert_eq!(loaded, ledger);
         assert!(loaded.proxy_bypass.is_empty());
+        assert!(loaded.no_proxy.is_empty());
 
         let txn = TxnFile {
             schema: SCHEMA,
@@ -1154,6 +1222,8 @@ mod tests {
                 trusted_cas: Vec::new(),
                 helper_sha256: None,
                 proxy_bypass: Vec::new(),
+                env_agent: false,
+                no_proxy: Vec::new(),
             },
             to: TxnGoal::Active {
                 generation: Generation::FIRST,
@@ -1161,8 +1231,32 @@ mod tests {
             started_at: datetime!(2026-12-09 12:00:00 UTC),
         };
         let mut v1 = serde_json::to_value(&txn).unwrap();
-        v1["from"].as_object_mut().unwrap().remove("proxy_bypass");
+        for field in ["proxy_bypass", "env_agent", "no_proxy"] {
+            v1["from"].as_object_mut().unwrap().remove(field);
+        }
         assert_eq!(serde_json::from_value::<TxnFile>(v1).unwrap(), txn);
+    }
+
+    #[test]
+    fn ledger_claims_and_releases_no_proxy_entries_per_variable() {
+        let mut ledger = OwnedLedger::default();
+        let upper = OwnedNoProxy::new(NoProxyVar::Upper, "daily-cloudcode-pa.googleapis.com");
+        let lower = OwnedNoProxy::new(NoProxyVar::Lower, "daily-cloudcode-pa.googleapis.com");
+        ledger.claim_no_proxy(&upper);
+        ledger.claim_no_proxy(&upper);
+        ledger.claim_no_proxy(&lower);
+        assert_eq!(ledger.no_proxy, [upper.clone(), lower.clone()]);
+        assert!(!ledger.is_empty());
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(json["no_proxy"][0]["variable"], "NO_PROXY");
+        assert_eq!(json["no_proxy"][1]["variable"], "no_proxy");
+        assert_eq!(json["no_proxy"][0]["host"], "daily-cloudcode-pa.googleapis.com");
+        assert_eq!(serde_json::from_value::<OwnedLedger>(json).unwrap(), ledger);
+        ledger.release_no_proxy(&upper);
+        assert_eq!(ledger.no_proxy, std::slice::from_ref(&lower));
+        ledger.release_no_proxy(&lower);
+        assert!(ledger.is_empty());
+        assert_eq!(NoProxyVar::Lower.to_string(), "no_proxy");
     }
 
     #[test]
