@@ -63,10 +63,15 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
+          EXTRA_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/agy-local dist/agy-local.sha256 dist/install.sh --clobber
           else
             gh release create "$TAG" dist/agy-local dist/agy-local.sha256 dist/install.sh \
               --title "agy-local $TAG" \
-              --generate-notes
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
           fi
