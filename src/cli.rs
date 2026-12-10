@@ -376,11 +376,8 @@ fn warn_all(outcome: &Outcome) {
     }
 }
 
-fn response_value(bytes: Option<&[u8]>) -> Value {
-    match bytes {
-        Some(bytes) => serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned())),
-        None => Value::Null,
-    }
+fn start_verified_message(verified: bool) -> &'static str {
+    if verified { "start: verified ok" } else { "start: done" }
 }
 
 pub fn no_proxy_covers(env: &NoProxyEnv, host: &str) -> bool {
@@ -464,7 +461,7 @@ fn start(args: StartArgs) -> Exit {
         } else {
             None
         };
-        let response = outcome.report.response.as_deref();
+        let verified = outcome.report.response.is_some();
         if json {
             emit_json(&json!({
                 "ok": true,
@@ -481,12 +478,10 @@ fn start(args: StartArgs) -> Exit {
                 "residue": outcome.residue,
                 "legacy_present": outcome.legacy.present(),
                 "legacy_purged": purged.map(|p| p.report.executed),
-                "response": response_value(response),
+                "verified": verified,
             }));
-        } else if let Some(bytes) = response {
-            let mut out = io::stdout().lock();
-            let _ = out.write_all(bytes);
-            let _ = out.flush();
+        } else {
+            say(start_verified_message(verified));
         }
         Exit::OK
     })
@@ -1811,9 +1806,8 @@ mod tests {
     }
 
     #[test]
-    fn response_values_are_parsed_when_json() {
-        assert_eq!(response_value(Some(br#"{"a":1}"#)), json!({"a": 1}));
-        assert_eq!(response_value(Some(b"plain")), json!("plain"));
-        assert_eq!(response_value(None), Value::Null);
+    fn start_log_reports_verified_ok_without_dumping_payload() {
+        assert_eq!(start_verified_message(true), "start: verified ok");
+        assert_eq!(start_verified_message(false), "start: done");
     }
 }
