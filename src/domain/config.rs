@@ -694,6 +694,8 @@ pub struct Snapshot {
     pub hosts: HostsView,
     pub trusted_cas: Vec<Digest>,
     pub helper_sha256: Option<Digest>,
+    #[serde(default)]
+    pub proxy_bypass: Vec<OwnedBypass>,
 }
 
 impl Snapshot {
@@ -703,6 +705,7 @@ impl Snapshot {
             && self.hosts.block.is_none()
             && self.trusted_cas.is_empty()
             && self.helper_sha256.is_none()
+            && self.proxy_bypass.is_empty()
     }
 
     pub fn is_drifted(&self) -> bool {
@@ -804,10 +807,27 @@ pub struct OwnedCa {
     pub recorded_at: OffsetDateTime,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OwnedBypass {
+    pub service: String,
+    pub host: String,
+}
+
+impl OwnedBypass {
+    pub fn new(service: &str, host: &str) -> Self {
+        Self {
+            service: service.to_owned(),
+            host: host.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedLedger {
     pub schema: u32,
     pub cas: Vec<OwnedCa>,
+    #[serde(default)]
+    pub proxy_bypass: Vec<OwnedBypass>,
 }
 
 impl Default for OwnedLedger {
@@ -815,6 +835,7 @@ impl Default for OwnedLedger {
         Self {
             schema: SCHEMA,
             cas: Vec::new(),
+            proxy_bypass: Vec::new(),
         }
     }
 }
@@ -845,8 +866,18 @@ impl OwnedLedger {
         self.cas.iter().find(|ca| &ca.sha256 == sha256)
     }
 
+    pub fn claim_bypass(&mut self, entry: &OwnedBypass) {
+        if !self.proxy_bypass.contains(entry) {
+            self.proxy_bypass.push(entry.clone());
+        }
+    }
+
+    pub fn release_bypass(&mut self, entry: &OwnedBypass) {
+        self.proxy_bypass.retain(|owned| owned != entry);
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.cas.is_empty()
+        self.cas.is_empty() && self.proxy_bypass.is_empty()
     }
 }
 
@@ -1056,6 +1087,7 @@ mod tests {
             hosts: HostsView::default(),
             trusted_cas: vec![Digest::of(b"ca")],
             helper_sha256: Some(Digest::of(b"helper")),
+            proxy_bypass: vec![OwnedBypass::new("Wi-Fi", "daily-cloudcode-pa.googleapis.com")],
         };
         let txn = |command: TxnCommand, to: TxnGoal| TxnFile {
             schema: SCHEMA,
@@ -1086,6 +1118,70 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&start).unwrap()).unwrap();
         assert_eq!(roundtrip, start);
         assert!(!from.is_absent());
+        let bypass_only = Snapshot {
+            committed: None,
+            job_loaded: false,
+            hosts: HostsView::default(),
+            trusted_cas: Vec::new(),
+            helper_sha256: None,
+            proxy_bypass: from.proxy_bypass.clone(),
+        };
+        assert!(!bypass_only.is_absent());
+        assert!(Snapshot { proxy_bypass: Vec::new(), ..bypass_only }.is_absent());
+    }
+
+    #[test]
+    fn v1_owned_and_txn_files_without_proxy_bypass_still_load() {
+        let mut ledger = OwnedLedger::default();
+        ledger.record_intent(CaId::from_bytes([1, 2, 3, 4]), Digest::of(b"ca"), datetime!(2026-12-09 12:00:00 UTC));
+        let mut v1 = serde_json::to_value(&ledger).unwrap();
+        v1.as_object_mut().unwrap().remove("proxy_bypass");
+        assert!(!v1.to_string().contains("proxy_bypass"));
+        let loaded: OwnedLedger = serde_json::from_value(v1).unwrap();
+        assert_eq!(loaded, ledger);
+        assert!(loaded.proxy_bypass.is_empty());
+
+        let txn = TxnFile {
+            schema: SCHEMA,
+            id: "t".into(),
+            pid: 1,
+            command: TxnCommand::Start,
+            policy: Policy::Rollback,
+            from: Snapshot {
+                committed: None,
+                job_loaded: false,
+                hosts: HostsView::default(),
+                trusted_cas: Vec::new(),
+                helper_sha256: None,
+                proxy_bypass: Vec::new(),
+            },
+            to: TxnGoal::Active {
+                generation: Generation::FIRST,
+            },
+            started_at: datetime!(2026-12-09 12:00:00 UTC),
+        };
+        let mut v1 = serde_json::to_value(&txn).unwrap();
+        v1["from"].as_object_mut().unwrap().remove("proxy_bypass");
+        assert_eq!(serde_json::from_value::<TxnFile>(v1).unwrap(), txn);
+    }
+
+    #[test]
+    fn ledger_claims_and_releases_exact_bypass_entries() {
+        let mut ledger = OwnedLedger::default();
+        let wifi = OwnedBypass::new("Wi-Fi", "daily-cloudcode-pa.googleapis.com");
+        let ethernet = OwnedBypass::new("Ethernet", "daily-cloudcode-pa.googleapis.com");
+        ledger.claim_bypass(&wifi);
+        ledger.claim_bypass(&wifi);
+        ledger.claim_bypass(&ethernet);
+        assert_eq!(ledger.proxy_bypass, [wifi.clone(), ethernet.clone()]);
+        assert!(!ledger.is_empty());
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(json["proxy_bypass"][0]["service"], "Wi-Fi");
+        assert_eq!(json["proxy_bypass"][0]["host"], "daily-cloudcode-pa.googleapis.com");
+        ledger.release_bypass(&wifi);
+        assert_eq!(ledger.proxy_bypass, std::slice::from_ref(&ethernet));
+        ledger.release_bypass(&ethernet);
+        assert!(ledger.is_empty());
     }
 
     #[test]

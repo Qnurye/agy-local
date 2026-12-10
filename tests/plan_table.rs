@@ -4,8 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use agy_local::cli::{Exit, exit_for, exit_for_outcome};
 use agy_local::domain::{
-    CaState, Generation, Hostname, ManagedHosts, OwnedCa, OwnedLedger, Payload, ProxyUrl,
-    PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
+    CaState, Generation, Hostname, ManagedHosts, OwnedBypass, OwnedCa, OwnedLedger, Payload,
+    ProxyUrl, PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
 };
 use agy_local::reconcile::{EngineError, FailureKind, PlanError, observe, plan};
 use agy_local::system::FileMode;
@@ -596,6 +596,7 @@ fn intent_only_ledger_entries_are_never_reused() {
             state: CaState::Intent,
             recorded_at: now(),
         }],
+        proxy_bypass: Vec::new(),
     };
     world.put_file(&world.layout.owned(), &serde_json::to_vec_pretty(&ledger).unwrap(), FileMode::PRIVATE);
     let names = planned(&world, &Target::Active(Box::new(desired(Tier::Pro))));
@@ -736,4 +737,236 @@ fn proxy_credentials_stay_out_of_public_state_json_and_clean_up_on_remove_or_uni
     assert!(world.file(&world.layout.proxy_auth()).is_some());
     world.converge(&request(TxnCommand::Uninstall, Target::Absent)).unwrap();
     assert!(world.file(&world.layout.proxy_auth()).is_none());
+}
+
+const HOST: &str = "daily-cloudcode-pa.googleapis.com";
+const NEW_HOST: &str = "cloudcode-pa.googleapis.com";
+const PREEXISTING: [&str; 2] = ["*.local", "DAILY-CLOUDCODE-PA.googleapis.com"];
+
+fn proxy_world() -> World {
+    let world = legacy_world();
+    world.add_service("Wi-Fi", true, true, &MACOS_BYPASS);
+    world.add_service("Ethernet", true, true, &PREEXISTING);
+    world.add_service("Shadowrocket", true, false, &[]);
+    world.add_service("Old VPN", false, true, &["*.local"]);
+    world
+}
+
+fn domains(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn owned(entries: &[(&str, &str)]) -> Vec<OwnedBypass> {
+    entries.iter().map(|(service, host)| OwnedBypass::new(service, host)).collect()
+}
+
+fn cold_start_with_bypass() -> Vec<&'static str> {
+    let mut names = COLD_START.to_vec();
+    let at = names.iter().position(|name| *name == "write-hosts").unwrap() + 1;
+    names.insert(at, "sync-proxy-bypass");
+    names
+}
+
+fn new_host_desired() -> agy_local::domain::Desired {
+    let mut wanted = desired(Tier::Ultra);
+    wanted.hosts = ManagedHosts::new(vec![Hostname::parse(NEW_HOST).unwrap()]).unwrap();
+    wanted
+}
+
+#[test]
+fn cold_start_claims_missing_bypass_entries_and_tolerates_rejecting_services() {
+    let world = proxy_world();
+    let target = Target::Active(Box::new(desired(Tier::Ultra)));
+    assert_eq!(planned(&world, &target), cold_start_with_bypass());
+
+    let outcome = world.start(Tier::Ultra);
+    assert_eq!(outcome.report.executed, cold_start_with_bypass());
+    assert_eq!(world.bypass("Wi-Fi"), domains(&["*.local", "169.254/16", HOST]));
+    assert_eq!(world.bypass("Ethernet"), domains(&PREEXISTING));
+    assert!(world.bypass("Shadowrocket").is_empty());
+    assert_eq!(world.bypass("Old VPN"), domains(&["*.local"]));
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+    assert!(
+        outcome.report.warnings.iter().any(|w| w.contains("Shadowrocket") && w.contains(HOST)),
+        "{:?}",
+        outcome.report.warnings
+    );
+    assert!(!outcome.report.warnings.iter().any(|w| w.contains("Wi-Fi") || w.contains("Ethernet")));
+
+    let again = world.start(Tier::Ultra);
+    assert_eq!(world.bypass("Wi-Fi"), domains(&["*.local", "169.254/16", HOST]));
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+    assert_eq!(again.generation.unwrap().get(), 1);
+}
+
+#[test]
+fn settled_bypass_lists_keep_repeated_start_idempotent() {
+    let world = legacy_world();
+    world.add_service("Wi-Fi", true, true, &MACOS_BYPASS);
+    world.add_service("Ethernet", true, true, &PREEXISTING);
+    world.start(Tier::Pro);
+    let target = Target::Active(Box::new(desired(Tier::Pro)));
+    assert_eq!(planned(&world, &target), ["flush-dns", "await-dns", "verify"]);
+
+    world.state().services.get_mut("Wi-Fi").unwrap().domains = domains(&MACOS_BYPASS);
+    assert_eq!(planned(&world, &target), ["sync-proxy-bypass", "flush-dns", "await-dns", "verify"]);
+    world.start(Tier::Pro);
+    assert_eq!(world.bypass("Wi-Fi"), domains(&["*.local", "169.254/16", HOST]));
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+}
+
+#[test]
+fn rejected_bypass_write_is_a_warning_and_claims_nothing() {
+    let world = proxy_world();
+    world.fail("bypass-set:Wi-Fi");
+    let outcome = world.start(Tier::Ultra);
+    assert!(outcome.report.executed.contains(&"verify"));
+    assert_eq!(world.bypass("Wi-Fi"), domains(&MACOS_BYPASS));
+    assert!(world.ledger().proxy_bypass.is_empty());
+    assert!(outcome.report.warnings.iter().any(|w| w.contains("Wi-Fi")), "{:?}", outcome.report.warnings);
+}
+
+#[test]
+fn failed_start_rolls_back_only_owned_bypass_entries() {
+    let table: [(&str, &str); 3] = [
+        ("hosts-replace", "write-hosts"),
+        ("flush", "flush-dns"),
+        ("curl-real", "verify"),
+    ];
+    for (op, step) in table {
+        let world = proxy_world();
+        let before = world.fingerprint();
+        world.fail(op);
+        let (failed_step, _, residue) = failed(world.converge(&start_request(desired(Tier::Pro))));
+        assert_eq!(failed_step, step, "{op}");
+        assert!(residue.is_empty(), "{op}: {residue:?}");
+        assert_eq!(world.fingerprint(), before, "{op}");
+        assert_eq!(world.bypass("Ethernet"), domains(&PREEXISTING), "{op}");
+        assert!(world.ledger().proxy_bypass.is_empty(), "{op}");
+    }
+}
+
+#[test]
+fn host_set_change_moves_owned_bypass_entries_and_failed_switch_restores_them() {
+    let world = proxy_world();
+    world.start(Tier::Ultra);
+    world.state().services.get_mut("Wi-Fi").unwrap().domains.push("*.corp.example".into());
+
+    let names = planned(&world, &Target::Active(Box::new(new_host_desired())));
+    assert!(names.contains(&"sync-proxy-bypass"), "{names:?}");
+    world.converge(&start_request(new_host_desired())).unwrap();
+    assert_eq!(
+        world.bypass("Wi-Fi"),
+        domains(&["*.local", "169.254/16", "*.corp.example", NEW_HOST])
+    );
+    assert_eq!(
+        world.bypass("Ethernet"),
+        domains(&["*.local", "DAILY-CLOUDCODE-PA.googleapis.com", NEW_HOST])
+    );
+    assert_eq!(
+        world.ledger().proxy_bypass,
+        owned(&[("Ethernet", NEW_HOST), ("Wi-Fi", NEW_HOST)])
+    );
+
+    let switched = world.fingerprint();
+    world.fail("curl-real");
+    let (step, _, residue) = failed(world.converge(&start_request(desired(Tier::Ultra))));
+    assert_eq!(step, "verify");
+    assert!(residue.is_empty(), "{residue:?}");
+    assert_eq!(world.fingerprint(), switched);
+    assert_eq!(
+        world.ledger().proxy_bypass,
+        owned(&[("Ethernet", NEW_HOST), ("Wi-Fi", NEW_HOST)])
+    );
+}
+
+#[test]
+fn stop_and_uninstall_remove_only_owned_bypass_entries_and_keep_user_additions() {
+    for (command, target) in [(TxnCommand::Stop, Target::Dormant), (TxnCommand::Uninstall, Target::Absent)] {
+        let world = proxy_world();
+        world.start(Tier::Ultra);
+        {
+            let mut state = world.state();
+            state.services.get_mut("Wi-Fi").unwrap().domains.push("*.corp.example".into());
+            state.services.get_mut("Ethernet").unwrap().domains.push("10.0.0.0/8".into());
+        }
+        let names = planned(&world, &target);
+        assert_eq!(names[..3], ["write-hosts", "flush-dns", "sync-proxy-bypass"], "{command:?}");
+        let outcome = world.converge(&request(command, target)).unwrap();
+        assert!(outcome.residue.is_empty(), "{command:?}: {:?}", outcome.residue);
+        assert_eq!(world.bypass("Wi-Fi"), domains(&["*.local", "169.254/16", "*.corp.example"]), "{command:?}");
+        assert_eq!(
+            world.bypass("Ethernet"),
+            domains(&["*.local", "DAILY-CLOUDCODE-PA.googleapis.com", "10.0.0.0/8"]),
+            "{command:?}"
+        );
+        assert!(world.ledger().proxy_bypass.is_empty(), "{command:?}");
+    }
+}
+
+#[test]
+fn uninstall_returns_bypass_lists_to_the_absent_fingerprint() {
+    let world = proxy_world();
+    let before = world.fingerprint();
+    world.start(Tier::Ultra);
+    world.converge(&start_request(new_host_desired())).unwrap();
+    world.converge(&request(TxnCommand::Uninstall, Target::Absent)).unwrap();
+    assert_eq!(world.fingerprint(), before);
+}
+
+#[test]
+fn failed_bypass_removal_is_reported_and_retried_by_the_next_stop() {
+    let world = proxy_world();
+    world.start(Tier::Ultra);
+    world.fail("bypass-set:Wi-Fi");
+    match world.converge(&request(TxnCommand::Stop, Target::Dormant)) {
+        Err(EngineError::Incomplete { errors, report, .. }) => {
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].step, "sync-proxy-bypass");
+            assert!(report.executed.contains(&"bootout"));
+        }
+        other => panic!("expected incomplete stop, got {other:?}"),
+    }
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+    assert!(world.bypass("Wi-Fi").contains(&HOST.to_owned()));
+    world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert_eq!(world.bypass("Wi-Fi"), domains(&MACOS_BYPASS));
+    assert!(world.ledger().proxy_bypass.is_empty());
+}
+
+#[test]
+fn stop_forgets_entries_on_network_services_that_were_deleted() {
+    let world = proxy_world();
+    world.start(Tier::Ultra);
+    world.state().services.remove("Wi-Fi");
+    let outcome = world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert!(outcome.residue.is_empty(), "{:?}", outcome.residue);
+    assert!(outcome.report.warnings.iter().any(|w| w.contains("Wi-Fi") && w.contains("gone")), "{:?}", outcome.report.warnings);
+    assert!(world.ledger().proxy_bypass.is_empty());
+}
+
+#[test]
+fn crash_between_bypass_intent_and_write_recovers_without_duplicates() {
+    let world = proxy_world();
+    let before = world.fingerprint();
+    world.crash_at("bypass-set:Wi-Fi");
+    let crashed = catch_unwind(AssertUnwindSafe(|| world.converge(&start_request(desired(Tier::Ultra)))));
+    assert!(crashed.is_err());
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+    assert_eq!(world.bypass("Wi-Fi"), domains(&MACOS_BYPASS));
+
+    let outcome = world.start(Tier::Ultra);
+    assert_eq!(outcome.recovered, Some(TxnCommand::Start));
+    assert_eq!(world.bypass("Wi-Fi"), domains(&["*.local", "169.254/16", HOST]));
+    assert_eq!(world.ledger().proxy_bypass, owned(&[("Wi-Fi", HOST)]));
+
+    world.crash_at("curl-real");
+    let crashed = catch_unwind(AssertUnwindSafe(|| world.converge(&start_request(new_host_desired()))));
+    assert!(crashed.is_err());
+    assert!(world.bypass("Wi-Fi").contains(&NEW_HOST.to_owned()));
+    let stop = world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert_eq!(stop.recovered, Some(TxnCommand::Start));
+    assert_eq!(world.bypass("Wi-Fi"), domains(&MACOS_BYPASS));
+    world.converge(&request(TxnCommand::Uninstall, Target::Absent)).unwrap();
+    assert_eq!(world.fingerprint(), before);
 }

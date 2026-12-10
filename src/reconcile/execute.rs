@@ -1,18 +1,20 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 
-use super::plan::{Check, CommitSpec, FailureKind, Step, TlsChoice};
+use super::plan::{BypassChange, Check, CommitSpec, FailureKind, Step, TlsChoice};
 use crate::domain::{
-    CaId, Digest, Generation, HostsDocument, HostsError, ManagedHosts, OwnedLedger,
+    CaId, Digest, Generation, HostsDocument, HostsError, ManagedHosts, OwnedBypass, OwnedLedger,
     ServingConfig, TlsRef,
 };
 use crate::pki::{self, PkiError};
 use crate::system::dns_cache::resolves_to_loopback_pair;
 use crate::system::keychain::AUTHORIZATION_NOTICE;
 use crate::system::launchd::render_plist;
+use crate::system::proxy_bypass::lists_host;
 use crate::system::{curl, FileMode, Machine, ProbeRequest, SysError};
 
 pub const HOSTS_ATTEMPTS: usize = 3;
@@ -196,6 +198,7 @@ impl<'m, 'a> Executor<'m, 'a> {
                 }
             }
             Step::WriteHosts(view) => self.rewrite_hosts(|doc| Ok(doc.render(view)))?,
+            Step::SyncProxyBypass(change) => self.sync_bypass(change)?,
             Step::PurgeLegacyHosts(hosts) => {
                 self.rewrite_hosts(|doc| Ok(doc.without_legacy(hosts)))?
             }
@@ -401,6 +404,74 @@ impl<'m, 'a> Executor<'m, 'a> {
         Ok(())
     }
 
+    fn sync_bypass(&mut self, change: &BypassChange) -> Result<(), StepFailure> {
+        for (service, entries) in by_service(&change.remove) {
+            self.release_bypass(service, &entries)?;
+        }
+        for (service, entries) in by_service(&change.add) {
+            self.claim_bypass(service, &entries)?;
+        }
+        Ok(())
+    }
+
+    fn release_bypass(&mut self, service: &str, entries: &[&OwnedBypass]) -> Result<(), StepFailure> {
+        let bypass = self.m.proxy_bypass;
+        let current = match bypass.get_bypass(service) {
+            Ok(current) => current,
+            Err(error) if !bypass.list_services().is_ok_and(|services| services.iter().any(|s| s == service)) => {
+                self.report.warnings.push(format!(
+                    "network service {service} is gone ({error}); forgetting its agy-local proxy bypass entries"
+                ));
+                return self.update_ledger(|ledger| entries.iter().for_each(|entry| ledger.release_bypass(entry)));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut next = current.clone();
+        for entry in entries {
+            if let Some(index) = next.iter().position(|domain| domain == &entry.host) {
+                next.remove(index);
+            }
+        }
+        if next != current {
+            bypass.set_bypass(service, &next)?;
+        }
+        self.update_ledger(|ledger| entries.iter().for_each(|entry| ledger.release_bypass(entry)))
+    }
+
+    fn claim_bypass(&mut self, service: &str, entries: &[&OwnedBypass]) -> Result<(), StepFailure> {
+        let bypass = self.m.proxy_bypass;
+        let skipped = |error: SysError| {
+            let hosts: Vec<&str> = entries.iter().map(|entry| entry.host.as_str()).collect();
+            format!(
+                "network service {service} rejected proxy bypass domains ({error}); add {} to its bypass list by hand if a proxy tool routes it",
+                hosts.join(", ")
+            )
+        };
+        let current = match bypass.get_bypass(service) {
+            Ok(current) => current,
+            Err(error) => {
+                self.report.warnings.push(skipped(error));
+                return Ok(());
+            }
+        };
+        let missing: Vec<&OwnedBypass> = entries
+            .iter()
+            .copied()
+            .filter(|entry| !lists_host(&current, &entry.host))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.update_ledger(|ledger| missing.iter().for_each(|entry| ledger.claim_bypass(entry)))?;
+        let mut next = current;
+        next.extend(missing.iter().map(|entry| entry.host.clone()));
+        if let Err(error) = bypass.set_bypass(service, &next) {
+            self.update_ledger(|ledger| missing.iter().for_each(|entry| ledger.release_bypass(entry)))?;
+            self.report.warnings.push(skipped(error));
+        }
+        Ok(())
+    }
+
     fn retire(&self, sha256: &Digest, id: CaId) -> Result<(), StepFailure> {
         let layout = &self.m.layout;
         let files = self.m.files;
@@ -423,4 +494,12 @@ impl<'m, 'a> Executor<'m, 'a> {
         }
         Ok(())
     }
+}
+
+fn by_service(entries: &[OwnedBypass]) -> BTreeMap<&str, Vec<&OwnedBypass>> {
+    let mut grouped: BTreeMap<&str, Vec<&OwnedBypass>> = BTreeMap::new();
+    for entry in entries {
+        grouped.entry(entry.service.as_str()).or_default().push(entry);
+    }
+    grouped
 }

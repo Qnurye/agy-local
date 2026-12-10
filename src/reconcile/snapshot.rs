@@ -17,6 +17,9 @@ pub fn capture(o: &Observed) -> Snapshot {
         .collect();
     trusted_cas.sort();
     trusted_cas.dedup();
+    let mut proxy_bypass = o.ledger.proxy_bypass.clone();
+    proxy_bypass.sort();
+    proxy_bypass.dedup();
     Snapshot {
         committed: o.committed.clone(),
         job_loaded: o.job_loaded,
@@ -27,6 +30,7 @@ pub fn capture(o: &Observed) -> Snapshot {
             .unwrap_or_else(|_| HostsView::released()),
         trusted_cas,
         helper_sha256: o.helper_sha256,
+        proxy_bypass,
     }
 }
 
@@ -64,6 +68,15 @@ pub fn differences(expected: &Snapshot, actual: &Snapshot) -> Vec<String> {
     }
     if expected.helper_sha256 != actual.helper_sha256 {
         out.push("privileged helper binary differs from the snapshot".to_owned());
+    }
+    for extra in actual.proxy_bypass.iter().filter(|entry| !expected.proxy_bypass.contains(entry)) {
+        out.push(format!(
+            "{} is still in the {} proxy bypass list; remove it with: sudo networksetup -setproxybypassdomains '{}' <remaining domains>",
+            extra.host, extra.service, extra.service
+        ));
+    }
+    for missing in expected.proxy_bypass.iter().filter(|entry| !actual.proxy_bypass.contains(entry)) {
+        out.push(format!("{} is no longer in the {} proxy bypass list", missing.host, missing.service));
     }
     out
 }

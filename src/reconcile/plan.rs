@@ -2,10 +2,11 @@ use time::OffsetDateTime;
 
 use super::observe::Observed;
 use crate::domain::{
-    CaId, Desired, Digest, Generation, Hostname, HostsError, HostsView, ManagedHosts, Payload,
-    ServingConfig, Snapshot, Target, TlsRef, UpstreamPolicy,
+    CaId, Desired, Digest, Generation, Hostname, HostsError, HostsView, ManagedHosts, OwnedBypass,
+    Payload, ServingConfig, Snapshot, Target, TlsRef, UpstreamPolicy,
 };
 use crate::legacy::LegacyAction;
+use crate::system::proxy_bypass::lists_host;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsChoice {
@@ -27,6 +28,12 @@ pub struct Check {
     pub generation: Generation,
     pub expected_paid_tier_id: String,
     pub hosts: ManagedHosts,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BypassChange {
+    pub add: Vec<OwnedBypass>,
+    pub remove: Vec<OwnedBypass>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +62,7 @@ pub enum Step {
     Reload(Generation),
     ProbeLoopback(Check),
     WriteHosts(HostsView),
+    SyncProxyBypass(BypassChange),
     FlushDns,
     AwaitDns(ManagedHosts),
     VerifyRealPath(Check),
@@ -101,6 +109,7 @@ impl Step {
             Step::Reload(_) => "reload",
             Step::ProbeLoopback(_) => "probe-loopback",
             Step::WriteHosts(_) => "write-hosts",
+            Step::SyncProxyBypass(_) => "sync-proxy-bypass",
             Step::FlushDns => "flush-dns",
             Step::AwaitDns(_) => "await-dns",
             Step::VerifyRealPath(_) => "verify",
@@ -203,6 +212,32 @@ fn healthy_generation(o: &Observed) -> Option<Generation> {
         .map(|status| status.generation)
 }
 
+fn sync_bypass(o: &Observed, wanted: Vec<OwnedBypass>) -> Option<Step> {
+    let remove: Vec<OwnedBypass> = o
+        .ledger
+        .proxy_bypass
+        .iter()
+        .filter(|owned| !wanted.contains(owned))
+        .cloned()
+        .collect();
+    let add: Vec<OwnedBypass> = wanted
+        .into_iter()
+        .filter(|entry| {
+            o.bypass_lists
+                .get(&entry.service)
+                .is_some_and(|domains| !lists_host(domains, &entry.host))
+        })
+        .collect();
+    (!add.is_empty() || !remove.is_empty()).then_some(Step::SyncProxyBypass(BypassChange { add, remove }))
+}
+
+fn bypass_for(o: &Observed, hosts: &ManagedHosts) -> Vec<OwnedBypass> {
+    o.bypass_lists
+        .keys()
+        .flat_map(|service| hosts.iter().map(move |host| OwnedBypass::new(service, host.as_str())))
+        .collect()
+}
+
 fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<Plan, PlanError> {
     let doc = o.hosts.as_ref().map_err(|e| PlanError::Hosts(e.clone()))?;
     let target_view = doc.active_view(&desired.hosts, desired.disable_conflicting_hosts)?;
@@ -295,6 +330,7 @@ fn plan_active(o: &Observed, desired: &Desired, now: OffsetDateTime) -> Result<P
     if released_block || doc.needs(&target_view) {
         steps.push(Step::WriteHosts(target_view));
     }
+    steps.extend(sync_bypass(o, bypass_for(o, &desired.hosts)));
     steps.extend([
         Step::FlushDns,
         Step::AwaitDns(desired.hosts.clone()),
@@ -337,6 +373,7 @@ pub fn plan_restore(o: &Observed, snapshot: &Snapshot) -> Plan {
         Ok(_) => {}
         Err(e) => residue.push(format!("cannot restore /etc/hosts: {e}")),
     }
+    steps.extend(sync_bypass(o, snapshot.proxy_bypass.clone()));
 
     let helper_restored = o.helper_sha256 != snapshot.helper_sha256
         && snapshot.helper_sha256.is_some()
@@ -429,6 +466,7 @@ fn plan_release(o: &Observed, uninstall: bool) -> Plan {
         Ok(_) => {}
         Err(e) => residue.push(format!("cannot release /etc/hosts: {e}")),
     }
+    steps.extend(sync_bypass(o, Vec::new()));
     if o.job_loaded {
         steps.push(Step::Bootout);
     }

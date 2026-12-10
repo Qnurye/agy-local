@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::daemon::upstream::netconf::{NetSnapshot, NetSource, SystemNet, SystemProxy};
 use crate::domain::{
     CaId, Desired, Digest, HostsDocument, Hostname, ManagedHosts, OwnedLedger, Payload, ProxyUrl,
     PurgeLegacy, ServingConfig, Target, Tier, TxnCommand, UpstreamPolicy,
@@ -978,10 +979,51 @@ fn upstream_check(layout: &Layout, o: &Observation) -> (Check, Option<UpstreamSu
     (evaluate_upstream(&summary, reprobed), Some(summary))
 }
 
+pub fn evaluate_proxy_bypass(net: &NetSnapshot, hosts: &ManagedHosts) -> Check {
+    if net.system_proxies.is_empty() {
+        return check("proxy-bypass", Verdict::Ok, "no system proxy enabled");
+    }
+    let active: Vec<String> = net.system_proxies.iter().map(SystemProxy::describe).collect();
+    let uncovered: Vec<&str> = hosts.iter().map(Hostname::as_str).filter(|host| !net.excluded(host)).collect();
+    if uncovered.is_empty() {
+        return check(
+            "proxy-bypass",
+            Verdict::Ok,
+            format!("system proxy {} bypasses {}", active.join(", "), hosts.to_strings().join(", ")),
+        );
+    }
+    check(
+        "proxy-bypass",
+        Verdict::Warn,
+        format!(
+            "system proxy {} is active and {} is not in its ExceptionsList, so Antigravity sends it to the proxy instead of agy-local; add {} to the proxy tool's bypass / skip-proxy list or rerun `sudo agy-local start`",
+            active.join(", "),
+            uncovered.join(", "),
+            uncovered.join(", ")
+        ),
+    )
+}
+
+fn proxy_bypass_check(hosts: &ManagedHosts) -> Check {
+    evaluate_proxy_bypass(&SystemNet.snapshot(hosts.primary().as_str()), hosts)
+}
+
+pub fn is_antigravity_process(command: &str) -> bool {
+    command.contains("language_server")
+        || (command.contains("--cloud_code_endpoint")
+            && command
+                .split_whitespace()
+                .any(|token| token.rsplit('/').next() == Some("agy")))
+}
+
 fn language_server_check(hosts: &ManagedHosts) -> Check {
-    let processes = SystemProcesses.find("language_server");
+    let processes: Vec<_> = SystemProcesses
+        .find("")
+        .into_iter()
+        .filter(|process| is_antigravity_process(&process.command))
+        .collect();
     if processes.is_empty() {
-        return check("language-server", Verdict::Skip, "Antigravity language_server is not running");
+        return check("language-server", Verdict::Skip, "no Antigravity language_server or agy process is running");
     }
     let mut warnings = Vec::new();
     for process in &processes {
@@ -1093,6 +1135,7 @@ fn doctor(args: OutputArgs) -> Exit {
         dns_check(&hosts),
         chain_check(&layout, &observation),
         upstream,
+        proxy_bypass_check(&hosts),
         language_server_check(&hosts),
         legacy_check(&observation, &hosts),
         orphan_check(&layout, &observation),
@@ -1369,6 +1412,72 @@ mod tests {
         assert!(proxy_bypass("language_server HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=.", &hosts).is_some());
         assert!(proxy_bypass("language_server all_proxy=socks5://127.0.0.1:7891 no_proxy=*", &hosts).is_none());
         assert!(proxy_bypass("language_server HOME=/Users/x", &hosts).is_none());
+    }
+
+    #[test]
+    fn antigravity_processes_include_agy_cli_workers_with_endpoints() {
+        assert!(is_antigravity_process("/Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com"));
+        assert!(is_antigravity_process("/usr/local/bin/agy --cloud_code_endpoint=https://daily-cloudcode-pa.googleapis.com worker"));
+        assert!(is_antigravity_process("node /opt/homebrew/lib/node_modules/agy/bin/agy --cloud_code_endpoint https://cloudcode-pa.googleapis.com"));
+        assert!(!is_antigravity_process("/usr/local/bin/agy chat"));
+        assert!(!is_antigravity_process("/usr/local/bin/agy-local doctor --cloud_code_endpoint"));
+        assert!(!is_antigravity_process("/usr/bin/vim notes-about-agy --cloud_code_endpoint"));
+    }
+
+    fn system_proxy(url: &str, scope: Option<&str>) -> SystemProxy {
+        SystemProxy {
+            url: ProxyUrl::parse(url).unwrap(),
+            scope: scope.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn proxy_bypass_check_warns_until_every_managed_host_is_excepted() {
+        let hosts = ManagedHosts::new(vec![
+            Hostname::parse("daily-cloudcode-pa.googleapis.com").unwrap(),
+            Hostname::parse("cloudcode-pa.example.com").unwrap(),
+        ])
+        .unwrap();
+        let direct = evaluate_proxy_bypass(&NetSnapshot::default(), &hosts);
+        assert_eq!((direct.name, direct.verdict, direct.detail.as_str()), ("proxy-bypass", Verdict::Ok, "no system proxy enabled"));
+
+        let mut net = NetSnapshot {
+            system_proxies: vec![
+                system_proxy("http://127.0.0.1:1082", Some("utun4")),
+                system_proxy("http://127.0.0.1:7890", None),
+            ],
+            exceptions: vec!["*.local".into(), "169.254/16".into()],
+            ..NetSnapshot::default()
+        };
+        let uncovered = evaluate_proxy_bypass(&net, &hosts);
+        assert_eq!(uncovered.verdict, Verdict::Warn);
+        for needle in [
+            "http://127.0.0.1:1082 (utun4)",
+            "http://127.0.0.1:7890",
+            "daily-cloudcode-pa.googleapis.com, cloudcode-pa.example.com",
+            "sudo agy-local start",
+        ] {
+            assert!(uncovered.detail.contains(needle), "{needle}: {}", uncovered.detail);
+        }
+
+        net.exceptions.push("*.googleapis.com".into());
+        let partial = evaluate_proxy_bypass(&net, &hosts);
+        assert_eq!(partial.verdict, Verdict::Warn);
+        assert!(partial.detail.contains("and cloudcode-pa.example.com is not"), "{}", partial.detail);
+        assert!(!partial.detail.contains("daily-cloudcode-pa.googleapis.com is not"), "{}", partial.detail);
+
+        net.exceptions.push("CLOUDCODE-PA.EXAMPLE.COM".into());
+        let covered = evaluate_proxy_bypass(&net, &hosts);
+        assert_eq!(covered.verdict, Verdict::Ok);
+        assert!(covered.detail.contains("http://127.0.0.1:1082 (utun4)"), "{}", covered.detail);
+
+        let active = Assessment {
+            state: "active",
+            issues: Vec::new(),
+        };
+        assert_eq!(doctor_exit(&active, std::slice::from_ref(&covered)), Exit::OK);
+        assert_eq!(doctor_exit(&active, &[direct, uncovered]), Exit::DEGRADED);
+        assert_eq!(Exit::DEGRADED.0, 11);
     }
 
     #[test]

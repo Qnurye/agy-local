@@ -109,3 +109,30 @@ fn injected_post_commit_cleanup_faults_never_roll_back() {
         assert_eq!(world.daemon().unwrap().config.tier(), Tier::Pro, "{step}");
     }
 }
+
+#[test]
+fn injected_bypass_sync_faults_roll_back_start_and_stay_forward_on_stop() {
+    let _environment = exclusive();
+    let world = World::absent(MACOS_HOSTS);
+    world.add_service("Wi-Fi", true, true, &MACOS_BYPASS);
+    let before = world.fingerprint();
+    inject(Some("sync-proxy-bypass"));
+    expect_injected(world.converge(&start_request(desired(Tier::Ultra))), "sync-proxy-bypass");
+    inject(None);
+    assert_eq!(world.fingerprint(), before);
+
+    world.start(Tier::Ultra);
+    assert_eq!(world.bypass("Wi-Fi").len(), MACOS_BYPASS.len() + 1);
+    inject(Some("sync-proxy-bypass"));
+    let stop = world.converge(&request(TxnCommand::Stop, Target::Dormant));
+    inject(None);
+    match stop {
+        Err(EngineError::Incomplete { errors, report, .. }) => {
+            assert_eq!(errors[0].step, "sync-proxy-bypass");
+            assert!(report.executed.contains(&"bootout"));
+        }
+        other => panic!("expected forward failure, got {other:?}"),
+    }
+    world.converge(&request(TxnCommand::Stop, Target::Dormant)).unwrap();
+    assert_eq!(world.bypass("Wi-Fi"), MACOS_BYPASS);
+}

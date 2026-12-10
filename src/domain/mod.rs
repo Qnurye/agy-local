@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 pub use config::{
-    CaId, CaState, Desired, Generation, OwnedCa, OwnedLedger, Policy, ProxyAuthFile, ProxyScheme,
+    CaId, CaState, Desired, Generation, OwnedBypass, OwnedCa, OwnedLedger, Policy, ProxyAuthFile, ProxyScheme,
     ProxyUrl, ProxyUrlError, PurgeLegacy, ServingConfig, Snapshot, StateFile, StateFileError,
     Target, TlsRef, TxnCommand, TxnFile, TxnGoal, UpstreamPolicy,
 };

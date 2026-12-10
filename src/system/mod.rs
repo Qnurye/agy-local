@@ -7,6 +7,7 @@ pub mod launchd;
 pub mod lock;
 pub mod privilege;
 pub mod process;
+pub mod proxy_bypass;
 
 use std::ffi::OsStr;
 use std::io;
@@ -21,6 +22,7 @@ use crate::ipc::{ClientError, ControlClient, DaemonStatus, UpstreamSummary};
 pub use curl::{CurlResponse, Expectation, ProbeRequest, VerifyError};
 pub use files::{FileMode, FileStore, Owner};
 pub use keychain::KeychainCert;
+pub use proxy_bypass::ProxyBypass;
 
 pub const LABEL: &str = "dev.agy-local.daemon";
 pub const SAFE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -208,6 +210,7 @@ pub struct Machine<'a> {
     pub dns: &'a dyn DnsCache,
     pub files: &'a dyn FileStore,
     pub ports: &'a dyn PortPreflight,
+    pub proxy_bypass: &'a dyn ProxyBypass,
     pub timing: Timing,
     pub progress: &'a dyn Fn(&str),
 }
@@ -223,6 +226,7 @@ pub struct RealSystem {
     pub files: files::FsStore,
     pub ports: process::SystemPorts,
     pub processes: process::SystemProcesses,
+    pub proxy_bypass: proxy_bypass::SystemProxyBypass,
 }
 
 impl RealSystem {
@@ -237,6 +241,7 @@ impl RealSystem {
             files: files::FsStore::new(privilege::is_root()),
             ports: process::SystemPorts::loopback_https(),
             processes: process::SystemProcesses,
+            proxy_bypass: proxy_bypass::SystemProxyBypass,
             layout,
         }
     }
@@ -253,6 +258,7 @@ impl RealSystem {
             dns: &self.dns,
             files: &self.files,
             ports: &self.ports,
+            proxy_bypass: &self.proxy_bypass,
             timing: Timing::SYSTEM,
             progress,
         }

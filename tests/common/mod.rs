@@ -18,7 +18,8 @@ use agy_local::pki;
 use agy_local::reconcile::{self, EngineError, Outcome, Request};
 use agy_local::system::{
     CurlProbe, CurlResponse, DaemonControl, DnsCache, FileMode, FileStore, HostsFile, Keychain,
-    KeychainCert, Launchd, Layout, Machine, PortPreflight, ProbeRequest, SysError, Timing,
+    KeychainCert, Launchd, Layout, Machine, PortPreflight, ProbeRequest, ProxyBypass, SysError,
+    Timing,
 };
 use time::OffsetDateTime;
 
@@ -26,6 +27,14 @@ pub const SELF_EXE: &str = "/usr/local/bin/agy-local";
 pub const BUILD_A: &[u8] = b"agy-local build A";
 pub const MACOS_HOSTS: &str = "##\n# Host Database\n##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1             localhost\n";
 pub const LEGACY_LINE: &str = "192.168.31.22 daily-cloudcode-pa.googleapis.com";
+pub const MACOS_BYPASS: [&str; 2] = ["*.local", "169.254/16"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkService {
+    pub enabled: bool,
+    pub settable: bool,
+    pub domains: Vec<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct FakeDaemon {
@@ -50,6 +59,7 @@ pub struct State {
     pub ops: Vec<String>,
     pub trust_prompts: u32,
     pub versions: BTreeMap<Vec<u8>, String>,
+    pub services: BTreeMap<String, NetworkService>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +69,7 @@ pub struct Fingerprint {
     pub dirs: BTreeSet<PathBuf>,
     pub keychain: BTreeSet<Digest>,
     pub loaded: bool,
+    pub bypass: BTreeMap<String, Vec<String>>,
 }
 
 pub struct World {
@@ -147,6 +158,11 @@ impl World {
             dirs: state.dirs.clone(),
             keychain: state.keychain.keys().copied().collect(),
             loaded: state.loaded,
+            bypass: state
+                .services
+                .iter()
+                .map(|(name, service)| (name.clone(), service.domains.clone()))
+                .collect(),
         }
     }
 
@@ -192,6 +208,25 @@ impl World {
         sha
     }
 
+    pub fn add_service(&self, name: &str, enabled: bool, settable: bool, domains: &[&str]) {
+        self.state().services.insert(
+            name.to_owned(),
+            NetworkService {
+                enabled,
+                settable,
+                domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+            },
+        );
+    }
+
+    pub fn bypass(&self, service: &str) -> Vec<String> {
+        self.state()
+            .services
+            .get(service)
+            .map(|s| s.domains.clone())
+            .unwrap_or_default()
+    }
+
     pub fn ops(&self) -> Vec<String> {
         self.state().ops.clone()
     }
@@ -219,6 +254,7 @@ impl World {
             dns: self,
             files: self,
             ports: self,
+            proxy_bypass: self,
             timing: Timing {
                 health_timeout: Duration::from_millis(30),
                 health_interval: Duration::from_millis(5),
@@ -620,5 +656,45 @@ impl PortPreflight for World {
             });
         }
         Ok(())
+    }
+}
+
+impl ProxyBypass for World {
+    fn list_services(&self) -> Result<Vec<String>, SysError> {
+        self.gate("networksetup-list")?;
+        Ok(self
+            .state()
+            .services
+            .iter()
+            .filter(|(_, service)| service.enabled)
+            .map(|(name, _)| name.clone())
+            .collect())
+    }
+
+    fn get_bypass(&self, service: &str) -> Result<Vec<String>, SysError> {
+        self.gate(&format!("bypass-get:{service}"))?;
+        self.state()
+            .services
+            .get(service)
+            .map(|s| s.domains.clone())
+            .ok_or_else(|| SysError::Command {
+                program: "networksetup".into(),
+                detail: "** Error: Unable to find item in network database.".into(),
+            })
+    }
+
+    fn set_bypass(&self, service: &str, domains: &[String]) -> Result<(), SysError> {
+        self.gate(&format!("bypass-set:{service}"))?;
+        let mut state = self.state();
+        match state.services.get_mut(service) {
+            Some(entry) if entry.settable => {
+                entry.domains = domains.to_vec();
+                Ok(())
+            }
+            _ => Err(SysError::Command {
+                program: "networksetup".into(),
+                detail: "** Error: The parameters were not valid.".into(),
+            }),
+        }
     }
 }

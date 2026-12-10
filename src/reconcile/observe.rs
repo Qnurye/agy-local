@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::{
     CaId, CaState, Digest, HostsDocument, HostsError, ManagedHosts, OwnedLedger, ServingConfig,
@@ -42,6 +42,7 @@ pub struct Observed {
     pub legacy: LegacyFindings,
     pub socket_present: bool,
     pub txn: Option<TxnFile>,
+    pub bypass_lists: BTreeMap<String, Vec<String>>,
 }
 
 impl Observed {
@@ -107,6 +108,16 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let state_dir = files.exists(&layout.state_dir);
     let log_dir = files.exists(&layout.log_dir);
+    let bypass_lists = m
+        .proxy_bypass
+        .list_services()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|service| {
+            let domains = m.proxy_bypass.get_bypass(&service).ok()?;
+            Some((service, domains))
+        })
+        .collect();
     Ok(Observed {
         self_sha256,
         helper_sha256: files.sha256(&layout.helper)?,
@@ -130,6 +141,7 @@ pub fn observe(m: &Machine<'_>, legacy_override: Option<Digest>) -> Result<Obser
         legacy,
         socket_present: files.exists(&layout.socket),
         txn,
+        bypass_lists,
     })
 }
 
